@@ -45,13 +45,44 @@ A customer or product ambiguity requires a more specific name. For financial wri
 
 ### 4. Enable microphone input (optional)
 
-In a second terminal, keep Compose running and prepare the small multilingual model:
+The default recognizer is now **Whisper Small (multilingual)**, running on the
+local CPU with INT8 inference, beam size 5 and a short retail vocabulary hint.
+No training is required. If upgrading from a previous version, update the
+existing root `.env` (do not replace your PIN or database settings):
+
+```dotenv
+OFFLINE_MODEL_SIZE=small
+OFFLINE_MODEL_PATH=local_models/whisper-small
+OFFLINE_CPU_THREADS=4
+OFFLINE_BEAM_SIZE=5
+OFFLINE_RETAIL_HINTS=true
+```
+
+Run `docker compose up --build` after updating the code and configuration.
+In a second terminal, keep Compose running and prepare the multilingual model:
 
 ```powershell
 docker compose exec api python -m app.voice.prepare_model
 ```
 
-This one-time download retrieves public speech-recognition model files, not a hosted AI service. It requires internet access and stores files under `backend/local_models/whisper-tiny` in the project directory. It does not send microphone recordings anywhere. After model preparation, refresh the dashboard. Select Hindi, English, or Auto, allow the microphone, tap to record, then tap again to stop. Review and correct the transcript before sending. The recorder limits each command to 15 seconds.
+This one-time download retrieves public pretrained speech-recognition model
+files, not a hosted AI service, and stores them under
+`backend/local_models/whisper-small` in the project directory. The old Tiny
+directory remains untouched; the legacy standard path is redirected to the
+configured model's standard directory. Internet is needed for preparation, not
+for inference. No microphone recordings are uploaded. After preparation,
+refresh the dashboard and sign in again if necessary. Confirm that it shows
+Whisper Small and the model files are ready. Select Hindi for primarily Hindi
+speech, English for English, or Auto for mixed speech. Tap to record, tap again
+to stop, then review and correct the transcript before sending. The recorder
+limits each command to 15 seconds.
+
+If Small is too slow on your CPU, set `OFFLINE_MODEL_SIZE=base` or `tiny` and
+the corresponding standard path (`local_models/whisper-base` or
+`local_models/whisper-tiny`), recreate the API container, and prepare that
+model. Model folders are separate; do not rename Tiny weights as Small.
+You can lower `OFFLINE_BEAM_SIZE` to 3 or disable `OFFLINE_RETAIL_HINTS` for
+comparison if hints appear to bias the transcript incorrectly.
 
 The typed-command interface works even if the model download fails. Optional read-aloud uses only an installed local English voice exposed by the browser; availability varies by device. Speech accuracy and speed depend on hardware, language, and noise. You do not need a network connection for assistant inference once the model is installed.
 
@@ -123,8 +154,11 @@ python tests/audio/replay_harness.py sample.wav --language hi
 
 | Variable | Description |
 |---|---|
-| OFFLINE_MODEL_PATH | Path to the prepared model (default local_models/whisper-tiny) |
+| OFFLINE_MODEL_SIZE | Multilingual model: tiny, base, small (default), or medium |
+| OFFLINE_MODEL_PATH | Optional custom directory; standard paths follow OFFLINE_MODEL_SIZE (default local_models/whisper-small) |
 | OFFLINE_CPU_THREADS | CPU threads for speech recognition (default 4) |
+| OFFLINE_BEAM_SIZE | Decoding beam size (default 5; range 1–8) |
+| OFFLINE_RETAIL_HINTS | Enable fixed, short bilingual vocabulary hints (default true) |
 | DATABASE_URL | PostgreSQL connection string |
 | PENDING_TTL_SECONDS | Pending action expiry (default 120) |
 | DUP_WINDOW_SECONDS | Duplicate detection window (default 90) |

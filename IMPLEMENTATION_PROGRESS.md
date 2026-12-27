@@ -40,3 +40,29 @@ The updated backend suite passed **128 tests** against disposable PostgreSQL 17 
 4. Evaluate the limited parser against a varied command set and improve coverage based on real recognition errors.
 
 This is a changed prototype architecture, not a claim that continuous cloud-based conversational functionality or proposal performance targets have been fulfilled. Production identity, multi-tenant isolation and external supplier integration remain out of scope.
+
+## Third development pass: higher-accuracy local speech recognition
+
+After the Tiny model produced incorrect Hindi/English transcripts in local user
+testing, the default was changed to multilingual Whisper Small with CPU INT8
+inference. Model preparation now downloads the configured variant into a
+separate directory and records its model size; an existing standard Tiny
+directory remains usable for rollback. The operator can tune the decoding beam
+(default 5) and fixed bilingual retail hints. The browser shows the configured
+model and the transcription language, and the parser accepts more common
+Hindi/English/Hinglish forms while rejecting negated or corrective transaction
+commands. Explicit transcript review and transaction approval remain mandatory.
+
+Validation: **157 backend tests passed** on disposable PostgreSQL 17, including
+mocked model preparation/inference configuration and transcript-to-intent
+regressions. The React/TypeScript production build passed. The actual Small
+weights and microphone recordings have not been evaluated in the development
+environment, so no recognition-accuracy or latency improvement is claimed.
+
+Local evaluation: use the same recorded or consistently spoken test commands
+with Tiny and Small, covering Hindi, English and Hinglish, with a mixture of
+read-only stock questions and synthetic sale/repayment proposals. Record
+transcript errors, exact intent/product/customer/quantity/amount matches and
+response time before any corrections. Reject unexpected pending proposals
+instead of approving them. Compare the same audio and settings across models
+where practical; do not use real customer data or commit private recordings.

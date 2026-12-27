@@ -4,7 +4,7 @@ import { useQuery } from '@tanstack/react-query'
 import { useVoice } from '../hooks/useVoice'
 
 const MAX_RECORD_MS = 15000
-const EXAMPLES = ['Stock of rice', 'Reorder mustard oil', 'Repay 300 for Suresh Kumar', 'Sell 2 kg rice to Ramesh Kumar', "Today's summary"]
+const EXAMPLES = ['Stock of rice', 'चावल का स्टॉक कितना है?', 'Aaj kitni sale hui?', 'Reorder mustard oil', 'Repay 300 for Suresh Kumar', 'Sell 2 kg rice to Ramesh Kumar', "Today's summary"]
 
 export default function MicPanel() {
   const { submitCommand, busy, transcripts, lastLatencyMs, error, canSpeak, readAloud, setReadAloud } = useVoice()
@@ -15,6 +15,7 @@ export default function MicPanel() {
   const [recordError, setRecordError] = useState<string | null>(null)
   const [language, setLanguage] = useState('auto')
   const [isTranscript, setIsTranscript] = useState(false)
+  const [transcriptLanguage, setTranscriptLanguage] = useState<string | null>(null)
   const recorder = useRef<MediaRecorder | null>(null)
   const streamRef = useRef<MediaStream | null>(null)
   const timer = useRef<number | undefined>(undefined)
@@ -25,7 +26,7 @@ export default function MicPanel() {
     queryFn: async () => {
       const res = await fetch('/api/assistant/status')
       if (!res.ok) throw new Error('Assistant status unavailable')
-      return res.json() as Promise<{ speech_ready: boolean; mode: string }>
+      return res.json() as Promise<{ speech_ready: boolean; mode: string; speech_model?: string }>
     },
     refetchInterval: 5000,
   })
@@ -57,7 +58,7 @@ export default function MicPanel() {
     setRecordError(null)
     if ('speechSynthesis' in window) window.speechSynthesis.cancel()
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true } })
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true } })
       if (!mounted.current) { stream.getTracks().forEach(track => track.stop()); return }
       streamRef.current = stream
       const type = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4'].find(value => MediaRecorder.isTypeSupported(value))
@@ -87,6 +88,7 @@ export default function MicPanel() {
           if (mounted.current) {
             setDraft(result.text)
             setIsTranscript(true)
+            setTranscriptLanguage(result.language === 'hi' ? 'Hindi' : result.language === 'en' ? 'English' : result.language)
           }
         } catch (err) {
           if (mounted.current) setRecordError(err instanceof Error ? err.message : 'Transcription failed')
@@ -111,6 +113,7 @@ export default function MicPanel() {
     const text = draft
     setDraft('')
     setIsTranscript(false)
+    setTranscriptLanguage(null)
     setRecordError(null)
     await submitCommand(text)
   }
@@ -135,13 +138,14 @@ export default function MicPanel() {
           {starting || transcribing ? <Loader2 className="animate-spin" /> : recording ? <Square size={24} /> : <Mic size={28}/>}
         </button>
         <span className="text-xs font-medium text-gray-600">{recording ? 'Recording… tap to finish' : transcribing ? 'Transcribing locally…' : starting ? 'Opening microphone…' : microphoneReady ? 'Tap to record (up to 15 seconds)' : 'Microphone setup pending'}</span>
+        <span className="text-xs text-gray-500">{status.data?.speech_model ?? 'Local Whisper'}{microphoneReady ? ' · model files ready' : ''}</span>
         <label className="flex items-center gap-2 text-xs text-gray-600">
           Speech language
           <select value={language} disabled={recording || transcribing} onChange={e=>setLanguage(e.target.value)} className="border rounded-md p-1 bg-white">
-            <option value="auto">Auto (Hindi / English)</option><option value="hi">Hindi</option><option value="en">English</option>
+            <option value="auto">Auto (Hindi / English / Hinglish)</option><option value="hi">Hindi</option><option value="en">English</option>
           </select>
         </label>
-        {!microphoneReady && <p className="text-xs text-gray-500 text-center">The local speech model is not ready. Typed commands work immediately.</p>}
+        {!microphoneReady && <p className="text-xs text-gray-500 text-center">{status.isError ? 'Could not check speech model status. Refresh or sign in again.' : 'Prepare the local model with docker compose exec api python -m app.voice.prepare_model. Typed commands work immediately.'}</p>}
       </div>
 
       <form onSubmit={send} className="space-y-2">
@@ -150,13 +154,14 @@ export default function MicPanel() {
           placeholder="e.g. चावल कितना बचा है?"
           className="w-full border border-gray-200 rounded-lg px-3 py-2 text-sm resize-y focus:ring-2 focus:ring-orange-400 outline-none disabled:opacity-60"
           disabled={busy || recording || transcribing} />
+        {isTranscript && <p className="text-xs text-gray-500">Transcription language: {transcriptLanguage ?? 'unknown'}. Check the item, quantity, customer and amount before sending.</p>}
         <button type="submit" disabled={!draft.trim() || busy || recording || transcribing}
           className="flex items-center justify-center gap-2 bg-brand-500 hover:bg-brand-600 disabled:opacity-40 text-white font-medium text-sm w-full py-2 rounded-lg">
           {busy ? <Loader2 className="animate-spin" size={16}/> : <Send size={16}/>} {isTranscript ? 'Send reviewed command' : 'Send command'}
         </button>
       </form>
       <div className="flex flex-wrap gap-1.5 mt-3">
-        {EXAMPLES.map(example => <button key={example} onClick={()=>{setDraft(example);setIsTranscript(false)}} disabled={busy || recording || transcribing}
+        {EXAMPLES.map(example => <button key={example} onClick={()=>{setDraft(example);setIsTranscript(false);setTranscriptLanguage(null)}} disabled={busy || recording || transcribing}
           className="text-xs bg-gray-100 hover:bg-gray-200 rounded-md px-2 py-1 text-gray-700 disabled:opacity-50">{example}</button>)}
       </div>
 

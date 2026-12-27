@@ -6,6 +6,7 @@ must still pass the existing database validation and dashboard approval.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from decimal import Decimal
 import re
 import unicodedata
 
@@ -18,10 +19,14 @@ HELP = (
 # names are left intact and handled by the resolver, never silently guessed.
 HINDI = {
     "आज का हिसाब": "aaj ka hisaab", "आज की बिक्री": "aaj ki sale",
+    "बकाया राशि": "balance", "कितना बचा हुआ है": "kitna bacha hai",
     "कितना बचा है": "kitna bacha hai", "कितना बचा": "kitna bacha",
     "कम स्टॉक": "low stock", "कितना उधार": "kitna udhaar",
-    "बचा हुआ": "remaining", "स्टॉक चेक": "stock check", "स्टॉक": "stock",
+    "बचा हुआ": "remaining", "स्टॉक चेक": "stock check", "स्टॉक": "stock", "चेक": "check",
     "चावल": "chawal", "आटा": "atta", "चीनी": "cheeni", "शक्कर": "cheeni",
+    "राइस": "rice", "शुगर": "sugar", "फ्लोर": "flour", "व्हीट": "wheat",
+    "मस्टर्ड ऑयल": "mustard oil", "सनफ्लावर ऑयल": "sunflower oil",
+    "मस्टर्ड ऑइल": "mustard oil", "ऑयल": "oil", "ऑइल": "oil",
     "मैगी": "maggi", "नमक": "namak", "चाय पत्ती": "chai patti",
     "सरसों का तेल": "sarson tel", "सरसों तेल": "sarson tel",
     "सूरजमुखी का तेल": "sunflower oil", "चना दाल": "chana dal",
@@ -32,19 +37,24 @@ HINDI = {
     "कुमार": "kumar", "यादव": "yadav", "शर्मा": "sharma", "गुप्ता": "gupta",
     "सिंह": "singh", "प्रिया": "priya", "देवी": "devi", "मुकेश": "mukesh",
     "वर्मा": "verma", "अंजलि": "anjali", "दीपक": "deepak", "जोशी": "joshi",
-    "किलो": "kilo", "किलोग्राम": "kg", "लीटर": "litre", "लिटर": "litre",
+    "किलो": "kilo", "किलोग्राम": "kg", "केजी": "kg", "लीटर": "litre", "लिटर": "litre",
     "पैकेट": "packet", "पीस": "piece", "रुपये": "rupees", "रुपए": "rupees",
     "रुपया": "rupees", "उधार": "udhaar", "उधारी": "udhaar",
-    "बाकी": "balance", "भुगतान": "repay", "वापस": "repay",
-    "बिक्री": "sale", "बेचो": "sell", "बेचा": "diya", "दिया": "diya", "दिए": "diye",
+    "बाकी": "balance", "बकाया": "balance", "बैलेंस": "balance", "भुगतान": "repay", "वापस": "repay",
+    "बिक्री": "sale", "सेल": "sale", "सेल्स": "sales", "बेच दो": "bech", "बेचो": "bech", "बेचा": "diya", "दिया": "diya", "दिए": "diye", "दिये": "diye",
     "दे दिए हैं": "de diye", "दे दिए": "de diye", "दोबारा मंगवाओ": "reorder",
     "मंगवाओ": "reorder", "रीऑर्डर": "reorder", "सुझाव": "suggest",
-    "कितना": "kitna", "बचा": "bacha", "है": "hai", "कुल": "total", "आज": "aaj",
+    "कितना": "kitna", "कितनी": "kitni", "कितने": "kitne", "बचा": "bacha", "बचे": "bache", "है": "hai", "हैं": "hain", "कुल": "total", "आज": "aaj",
+    "हुई": "hui", "हुआ": "hua", "बताओ": "batao", "प्लीज": "please", "कृपया": "please",
     "को": "ko", "ने": "ne", "का": "ka", "की": "ki", "के": "ke",
     "और": "aur", "में": "mein", "जोड़ो": "add", "करो": "karo", "कर दो": "kar do",
     "एक": "ek", "दो": "do", "तीन": "teen", "चार": "char", "पाँच": "paanch",
     "पांच": "paanch", "छह": "chhe", "सात": "saat", "आठ": "aath", "नौ": "nau",
     "दस": "das", "सौ": "sau", "आधा": "aadha", "डेढ़": "dedh", "ढाई": "dhai",
+    "बीस": "20", "तीस": "30", "चालीस": "40", "पचास": "50", "साठ": "60",
+    "सत्तर": "70", "अस्सी": "80", "नब्बे": "90", "हजार": "hazaar", "हज़ार": "hazaar",
+    "दो सौ पचास": "250", "एक सौ पचास": "150", "तीन सौ पचास": "350",
+    "नहीं": "nahi", "नही": "nahi", "मत": "mat",
 }
 NUMBER_WORDS = {
     "zero": "0", "one": "1", "two": "2", "three": "3", "four": "4", "five": "5",
@@ -52,12 +62,16 @@ NUMBER_WORDS = {
     "ek": "1", "do": "2", "teen": "3", "char": "4", "chaar": "4", "paanch": "5",
     "panch": "5", "chhe": "6", "saat": "7", "aath": "8", "nau": "9", "das": "10",
     "aadha": "0.5", "half": "0.5", "dedh": "1.5", "dhai": "2.5", "savaa": "1.25",
+    "eleven": "11", "twelve": "12", "thirteen": "13", "fourteen": "14",
+    "fifteen": "15", "sixteen": "16", "seventeen": "17", "eighteen": "18",
+    "nineteen": "19", "twenty": "20", "thirty": "30", "forty": "40", "fifty": "50",
+    "sixty": "60", "seventy": "70", "eighty": "80", "ninety": "90",
 }
 # Don't turn the approval phrase "kar do" into a quantity.
 NUM = r"\d+(?:\.\d+)?"
-UNIT = r"kg|kilo(?:gram)?s?|litres?|liters?|ltr|packets?|packs?|pkt|pieces?|pcs|bottles?"
+UNIT = r"kgs?|kilo(?:gram)?s?|litres?|liters?|ltr|packets?|packs?|pkt|pieces?|pcs|bottles?"
 MONEY = r"(?:rs\.?\s*|₹\s*)?"
-FORBIDDEN = re.compile(r"\b(?:delete|remove|refund|change price|password|transfer|upi|payment link|cancel)\b")
+FORBIDDEN = re.compile(r"\b(?:delete|remove|refund|change price|password|transfer|upi|payment link|cancel|not|never|don['’]t|nahi|nahin|mat|instead|without)\b")
 
 
 @dataclass(frozen=True)
@@ -76,10 +90,15 @@ def normalize(text: str) -> str:
         text = re.sub(r"(?<!\S)" + re.escape(source) + r"(?=\s|,|$)", dest, text)
     text = re.sub(r"\bkar do\b", "karo", text)
     text = re.sub(r"\b(?:rupaye|rupay|rupya|rupee)\b", "rupees", text)
+    # Preserve an English query phrase instead of converting its "do" to 2.
+    text = re.sub(r"\bdo (?:we|you) have\b", "is in stock", text)
     for source, dest in NUMBER_WORDS.items():
         text = re.sub(r"\b" + re.escape(source) + r"\b", dest, text)
-    text = re.sub(r"\b(\d+)\s+(?:sau|hundred)\b", lambda m: str(int(m[1]) * 100), text)
-    text = re.sub(r"\b(\d+)\s+(?:hazaar|thousand)\b", lambda m: str(int(m[1]) * 1000), text)
+    # Match the entire decimal: e.g. "dhai sau" is 250, not 2.500.
+    text = re.sub(r"(?<![\d.])\b(\d+(?:\.\d+)?)\s+(?:sau|hundred)\b",
+                  lambda m: format(Decimal(m[1]) * 100, "f"), text)
+    text = re.sub(r"(?<![\d.])\b(\d+(?:\.\d+)?)\s+(?:hazaar|thousand)\b",
+                  lambda m: format(Decimal(m[1]) * 1000, "f"), text)
     return " ".join(text.split()).strip(" ,")
 
 
@@ -103,12 +122,12 @@ def parse_items(value: str) -> list[dict]:
         raise ValueError("Use 1 to 10 items in a single sale.")
     items = []
     for line in lines:
-        match = re.fullmatch(rf"({NUM})\s+(?:({UNIT})\s+)?(.+)", line.strip())
+        match = re.fullmatch(rf"({NUM})\s+(?:({UNIT})\s+(?:of\s+)?)?(.+)", line.strip())
         if not match:
             raise ValueError("Specify every quantity and product, for example 2 kg rice.")
         qty, unit, product = match.groups()
         if unit:
-            unit = {"bottles": "bottle", "kilos": "kg"}.get(unit, unit)
+            unit = {"bottles": "bottle", "kilos": "kg", "kgs": "kg"}.get(unit, unit)
         items.append({"product": entity(product), "qty": numeric(qty), **({"unit": unit} if unit else {})})
     return items
 
@@ -123,7 +142,9 @@ def parse_command(raw: str) -> Command:
     # speech or an untrusted transcript.
     if text in {"yes", "haan", "han", "confirm", "approve", "karo", "हाँ", "हां", "okay", "ok"}:
         raise ValueError("Use Approve on the pending card after checking the exact transaction.")
-    if re.fullmatch(r"(?:today'?s? |daily )?(?:summary|sales summary|sale summary|hisaab|ka hisaab|ki sale|total sale)(?: batao| show)?", text) or (
+    if re.fullmatch(r"(?:show (?:me )?)?(?:today'?s? |daily )?(?:summary|sales summary|sale summary|hisaab|ka hisaab|ki sale|total sale|sales)(?: batao| show)?", text) or re.fullmatch(
+        r"(?:kitni|kitna) (?:sale|sales)(?: hui| hua| hui hai| hua hai)?", text
+    ) or (
         ("kitni sale" in text or "kitna sale" in text) and "udhaar" in text
     ):
         return Command("get_daily_summary", {})
@@ -167,15 +188,19 @@ def parse_command(raw: str) -> Command:
     if m:
         credit = numeric(m[1] or m[2])
         sale = sale[:m.start()].strip(" ,")
-    m = re.fullmatch(r"(?:sell|sale) (.+?)(?: to (.+))?", sale)
+    m = re.fullmatch(r"(?:sell|sale|bech) (.+?)(?: to (.+))?", sale)
     customer = None
     if m:
         items = parse_items(m[1])
         customer = entity(m[2]) if m[2] else None
     else:
-        m = re.fullmatch(r"(.+?) ko (.+?) (?:diya|diye|de diya|de diye)(?:,? sale update karo)?", sale)
+        m = re.fullmatch(r"(.+?) ko (.+?) (?:diya|diye|de diya|de diye|bech)(?:,? sale update karo)?", sale)
         if m:
             customer, items = entity(m[1]), parse_items(m[2])
+        else:
+            m = re.fullmatch(r"(.+?) bech", sale)
+            if m:
+                items = parse_items(m[1])
     if m:
         if credit is not None and not customer:
             raise ValueError("A credit sale needs a named customer.")
@@ -188,9 +213,11 @@ def parse_command(raw: str) -> Command:
         if m:
             return Command("suggest_reorder", {"product": entity(m[1])})
     for pattern in (
-        r"(?:check )?stock(?: of| for)? (.+)",
-        r"(.+?) (?:ka )?stock(?: check| check karo| batao)?",
-        r"(.+?) kitna bacha(?: hai)?",
+        r"how much (.+?) (?:is left|is in stock|is available)",
+        r"how many (.+?) (?:are left|are in stock|are available)",
+        r"(?:(?:check|show(?: me)?) (?:the )?)?stock(?: of| for)? (.+)",
+        r"(.+?) (?:ka )?stock(?: check| check karo| batao| kitna(?: hai)?| level)?",
+        r"(.+?) (?:kitna|kitne) (?:bacha|bache)(?: hai| hain)?",
     ):
         m = re.fullmatch(pattern, text)
         if m:

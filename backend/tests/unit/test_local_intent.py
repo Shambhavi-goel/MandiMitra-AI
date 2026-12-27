@@ -63,3 +63,62 @@ def test_invalid_or_unsafe_command_never_dispatches(text):
 def test_pending_reply_does_not_claim_written():
     reply = reply_for("propose_sale", {"status": "needs_confirmation", "summary": "Rice 2 kg"})
     assert "Nothing has been committed" in reply
+
+
+@pytest.mark.parametrize("text, product", [
+    ("चावल का स्टॉक कितना है?", "chawal"),
+    ("राइस का स्टॉक चेक करो", "rice"),
+    ("शुगर का स्टॉक बताओ", "sugar"),
+    ("How much rice is left?", "rice"),
+    ("How much mustard oil do we have?", "mustard oil"),
+    ("Check the stock of atta.", "atta"),
+    ("मस्टर्ड ऑयल कितना बचा है", "mustard oil"),
+])
+def test_recognizer_style_stock_queries(text, product):
+    command = parse_command(text)
+    assert command.tool == "get_stock"
+    assert command.args == {"product": product}
+
+
+@pytest.mark.parametrize("text", [
+    "आज कितनी सेल हुई?", "Aaj kitni sale hui", "Show me today's sales",
+])
+def test_recognizer_style_summary(text):
+    assert parse_command(text).tool == "get_daily_summary"
+
+
+@pytest.mark.parametrize("text", [
+    "रमेश कुमार को दो किलो राइस बेच दो",
+    "Sell two kilograms of rice to Ramesh Kumar",
+    "Sell 2 kgs rice to Ramesh Kumar",
+])
+def test_transcribed_sales_preserve_item_quantity_customer(text):
+    command = parse_command(text)
+    assert command.tool == "propose_sale"
+    assert command.args["items"][0]["qty"] == 2
+    assert command.args["items"][0]["product"] == "rice"
+    assert command.args["customer"] == "ramesh kumar"
+
+
+@pytest.mark.parametrize("text, amount", [
+    ("सुरेश कुमार ने ढाई सौ रुपये दिए", 250),
+    ("सुरेश कुमार ने दो सौ पचास रुपये दिए", 250),
+    ("Repay two hundred for Suresh Kumar", 200),
+    ("Repay 1.5 thousand for Suresh Kumar", 1500),
+])
+def test_transcribed_amounts_not_silently_changed(text, amount):
+    command = parse_command(text)
+    assert command.tool == "propose_repayment"
+    assert command.args["amount_rupees"] == amount
+
+
+@pytest.mark.parametrize("text", [
+    "Don't sell 2 kg rice to Ramesh Kumar",
+    "रमेश कुमार को दो किलो चावल मत बेच दो",
+    "Sell 2 kg rice to Ramesh Kumar instead",
+    "Sell 2 kg rice to Ramesh Kumar not Suresh Kumar",
+    "सुरेश कुमार ने तीन सौ रुपये नहीं दिए",
+])
+def test_negated_or_corrective_transcripts_require_clarification(text):
+    with pytest.raises(ValueError):
+        parse_command(text)

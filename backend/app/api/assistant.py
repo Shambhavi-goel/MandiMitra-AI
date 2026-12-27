@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
 from app.api.auth import COOKIE
+from app.config import settings
 from app.voice.confirm_gate import SessionState
 from app.voice.gateway import dispatch_tool
 from app.voice.local_intent import parse_command
@@ -72,7 +73,9 @@ def reply_for(tool: str, result: dict, follow_up: str | None = None) -> str:
 
 @router.get("/status")
 async def status():
-    return {"mode": "offline", "speech_ready": model_ready(), "typed_commands": True}
+    return {"mode": "offline", "speech_ready": model_ready(), "typed_commands": True,
+            "speech_model": f"Whisper {settings.offline_model_size.title()}",
+            "speech_model_size": settings.offline_model_size, "beam_size": settings.offline_beam_size}
 
 
 @router.post("/transcribe")
