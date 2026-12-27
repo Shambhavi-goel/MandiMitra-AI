@@ -84,7 +84,37 @@ model. Model folders are separate; do not rename Tiny weights as Small.
 You can lower `OFFLINE_BEAM_SIZE` to 3 or disable `OFFLINE_RETAIL_HINTS` for
 comparison if hints appear to bias the transcript incorrectly.
 
-The typed-command interface works even if the model download fails. Optional read-aloud uses only an installed local English voice exposed by the browser; availability varies by device. Speech accuracy and speed depend on hardware, language, and noise. You do not need a network connection for assistant inference once the model is installed.
+The typed-command interface works even if the model download fails. Replies
+are now generated in Hindi from structured database results, including stock,
+prices, balances, proposed transactions, verified receipts and clarification
+questions. The Hindi read-aloud option prefers an installed local Hindi
+browser voice and falls back to the Hindi eSpeak NG synthesizer bundled in the
+API Docker image. The fallback sounds more robotic than a neural voice, but
+runs fully offline and does not need a separate speech model or API key. Enable
+**हिंदी में जवाब सुनें**, or use **Replay Hindi reply** if automatic playback is
+blocked. Rebuild the API image after this update to install the synthesizer:
+
+```powershell
+docker compose up --build
+```
+
+Your existing Whisper Small weights and database volume are preserved. For
+speech recognition errors, select Hindi for Hindi-dominant speech (including
+many Hinglish commands) and English for English-dominant speech; carefully
+review the transcript. Try the following read-only questions:
+
+- आशीर्वाद आटा कितना बचा है?
+- सफोला रिफाइंड ऑयल कितना बचा है?
+- शक्ति आटा का स्टॉक बताओ।
+
+The resolver matches normalized brand aliases against existing catalog rows
+and offers a choice if a generic request has several matching brands. Known
+recognition spellings are handled without changing the catalog or requiring
+demo data resets. An explicitly observed garbled brand phrase is eligible
+only for read-only lookup, not a sale or other write. Recognition is still
+imperfect; never approve a proposal whose name, quantity or amount is wrong.
+Speech accuracy and speed depend on hardware, language and noise. Once the
+speech model is installed, inference and Hindi read-aloud both work offline.
 
 ### 5. Stop the demo
 

@@ -21,8 +21,8 @@ _model_key = None
 
 # Short noun lists, not complete command examples or suggested quantities.
 # Hints bias recognition; they never supply missing transactional information.
-RETAIL_TERMS_EN = "kirana, atta, chawal, cheeni, udhaar, dal, ghee, namak, mustard oil, stock, ledger, repayment, reorder, rupees"
-RETAIL_TERMS_HI = "किराना, आटा, चावल, चीनी, उधार, दाल, घी, नमक, सरसों का तेल, स्टॉक, बकाया, रुपये"
+RETAIL_TERMS_EN = "kirana, atta, chawal, cheeni, udhaar, dal, ghee, namak, mustard oil, stock, ledger, repayment, reorder, rupees, Aashirvaad, Shakti, Saffola, refined oil, Dhara, Fortune, Amul"
+RETAIL_TERMS_HI = "किराना, आटा, चावल, चीनी, उधार, दाल, घी, नमक, सरसों का तेल, स्टॉक, बकाया, रुपये, आशीर्वाद, शक्ति, सफोला, रिफाइंड ऑयल, धारा, फॉर्च्यून, अमूल"
 
 
 def model_files_present(path: Path) -> bool:

@@ -5,6 +5,7 @@ from app.db import get_conn
 from app.services import pending as pending_svc
 from app.voice.confirm_gate import SessionState
 from app.voice.gateway import dispatch_tool
+from app.voice.hindi_reply import receipt_hi
 
 router = APIRouter(prefix="/api/pending", tags=["pending"])
 
@@ -30,7 +31,7 @@ async def _dashboard_action(token: str, tool: str):
     result = await dispatch_tool(session, tool, {"token": token}, dashboard_approval=True)
     if result.get("status") not in {"committed", "cancelled"}:
         raise HTTPException(409, detail=result.get("reason", result.get("status")))
-    return result
+    return {**result, "reply_hi": receipt_hi(result)}
 
 
 @router.post("/{token}/confirm")

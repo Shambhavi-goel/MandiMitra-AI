@@ -224,6 +224,31 @@ class TestExceptionMatrix:
         res = await resolve_product(db_conn, "oil")
         assert res.status == "ambiguous"
 
+    async def test_brand_transcripts_resolve_actual_products_without_reseeding_aliases(self, db_conn):
+        from app.services.resolver import resolve_product
+        from app.voice.local_intent import parse_command
+        from app.voice.gateway import dispatch_tool
+        from app.voice.confirm_gate import SessionState
+
+        for text, expected, qty in (
+            ("आशिर्वाद, आटा कितना बचा है", "Wheat Flour (Aashirvaad)", 12),
+            ("सफोला, रिफिन, डोई कितना बचा है", "Refined Oil (Saffola)", 4),
+            ("Stock of Wheat Flour (Shakti)", "Wheat Flour (Shakti)", 18),
+        ):
+            parsed = parse_command(text)
+            result = await dispatch_tool(SessionState(id="brand-test"), parsed.tool, parsed.args)
+            assert result["status"] == "ok", result
+            assert result["product"] == expected
+            assert result["stock_qty"] == qty
+
+        ambiguous = await resolve_product(db_conn, "atta")
+        assert ambiguous.status == "ambiguous"
+        assert {c["name"] for c in ambiguous.candidates} == {
+            "Wheat Flour (Aashirvaad)", "Wheat Flour (Shakti)"
+        }
+        unclear_write = await resolve_product(db_conn, "saffola refined डोई")
+        assert unclear_write.status == "not_found"
+
     async def test_ex02_ambiguous_customer(self, db_conn):
         """EX-02: Similar customer names → ambiguous."""
         from app.services.resolver import resolve_customer

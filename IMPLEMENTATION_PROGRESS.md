@@ -66,3 +66,30 @@ transcript errors, exact intent/product/customer/quantity/amount matches and
 response time before any corrections. Reject unexpected pending proposals
 instead of approving them. Compare the same audio and settings across models
 where practical; do not use real customer data or commit private recordings.
+
+## Fourth development pass: brand-aware lookups and spoken Hindi replies
+
+User testing showed Whisper Small omitted or misrecognized Hindi/English brand
+names. The specific Aashirvaad atta and Saffola refined oil transcripts now
+exercise the catalog resolver in regression tests. The resolver normalizes
+both stored and incoming brand aliases, asks for confirmation of generic
+flour/oil choices, and uses an exact observed garbled alias only for read-only
+stock lookup. The raw transcript remains editable; no uncertain spoken alias
+is allowed to bypass pending sale approval. No seed data change or volume
+reset is required. Whisper Small remains the configured ASR engine and its
+retail hints include major catalog brands.
+
+All command responses and verified approval receipts now include a Hindi
+template assembled from actual structured business data. The frontend reads
+those Hindi replies using an installed local Hindi voice if available, or the
+API's bounded, authenticated eSpeak NG Hindi WAV endpoint. The latter is
+included in the Dockerfile and needs no new model download. Hindi playback has
+a replay control and stops before recording. The fallback is intentionally
+lightweight and sounds synthetic.
+
+Validation: **166 backend tests passed** against disposable PostgreSQL 17,
+including the two reported brand queries, ambiguity safety, Hindi templates,
+and mocked local audio synthesis/endpoint checks. The React/TypeScript build
+passed. Raw ASR accuracy, actual eSpeak synthesis in Docker, and browser
+playback still require validation on the user's machine; the audio binary is
+not installed in this development environment.

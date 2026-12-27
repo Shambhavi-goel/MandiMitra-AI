@@ -7,7 +7,8 @@ const MAX_RECORD_MS = 15000
 const EXAMPLES = ['Stock of rice', 'चावल का स्टॉक कितना है?', 'Aaj kitni sale hui?', 'Reorder mustard oil', 'Repay 300 for Suresh Kumar', 'Sell 2 kg rice to Ramesh Kumar', "Today's summary"]
 
 export default function MicPanel() {
-  const { submitCommand, busy, transcripts, lastLatencyMs, error, canSpeak, readAloud, setReadAloud } = useVoice()
+  const { submitCommand, busy, transcripts, lastLatencyMs, error, canSpeak, readAloud, setReadAloud,
+    lastHindiReply, speechError, replayLastReply, stopSpeech, lastToolResult } = useVoice()
   const [draft, setDraft] = useState('')
   const [recording, setRecording] = useState(false)
   const [starting, setStarting] = useState(false)
@@ -56,7 +57,7 @@ export default function MicPanel() {
     }
     setStarting(true)
     setRecordError(null)
-    if ('speechSynthesis' in window) window.speechSynthesis.cancel()
+    stopSpeech()
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true } })
       if (!mounted.current) { stream.getTracks().forEach(track => track.stop()); return }
@@ -167,9 +168,25 @@ export default function MicPanel() {
 
       <label className="flex items-center gap-2 text-xs text-gray-600 mt-3">
         <input type="checkbox" checked={readAloud} disabled={!canSpeak} onChange={e=>setReadAloud(e.target.checked)}/>
-        <Volume2 size={14}/> Read replies aloud (local voice)
+        <Volume2 size={14}/> हिंदी में जवाब सुनें (Hindi voice)
       </label>
-      {!canSpeak && <p className="text-xs text-gray-400 ml-5">No installed offline English voice detected.</p>}
+      {!canSpeak && <p className="text-xs text-gray-400 ml-5">Hindi audio is not ready. Rebuild the API image; Hindi text replies still work.</p>}
+      {lastHindiReply && <button type="button" disabled={!canSpeak || recording || transcribing} onClick={replayLastReply}
+        className="mt-2 flex items-center gap-2 text-xs font-medium text-brand-600 disabled:opacity-40">
+        <Volume2 size={14}/> Replay Hindi reply
+      </button>}
+      {speechError && <p className="text-xs text-amber-700 mt-2" role="status">{speechError}</p>}
+      {lastToolResult?.tool === 'get_stock' && lastToolResult.result.status === 'ambiguous' &&
+        Array.isArray(lastToolResult.result.candidates) && (
+          <div className="mt-3 rounded-lg bg-gray-50 p-2 space-y-2">
+            <p className="text-xs font-medium text-gray-700">Choose the product you meant:</p>
+            {lastToolResult.result.candidates.map((candidate: { name: string }) =>
+              <button type="button" key={candidate.name} disabled={busy || recording || transcribing}
+                onClick={() => {setDraft(`Stock of ${candidate.name}`); setIsTranscript(false); setTranscriptLanguage(null)}}
+                className="block text-left text-xs text-brand-600 hover:underline disabled:opacity-40">{candidate.name}</button>
+            )}
+          </div>
+        )}
       {(recordError || error) && <p role="alert" className="text-sm text-red-700 bg-red-50 rounded-lg p-3 mt-3">{recordError || error}</p>}
 
       <div className="border-t pt-3 mt-4">

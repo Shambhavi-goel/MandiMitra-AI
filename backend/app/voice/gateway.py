@@ -159,6 +159,7 @@ async def _run_tool(
         prod_res = await resolve_product(
             conn, args["product"],
             context_ids=session.context_product_ids(),
+            read_only=True,
         )
         if prod_res.status == "not_found":
             return {"status": "not_found", "detail": f"Product not found: '{args['product']}'"}

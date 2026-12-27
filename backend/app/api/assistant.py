@@ -5,7 +5,7 @@ import hashlib
 import logging
 from typing import Literal
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
@@ -15,6 +15,8 @@ from app.voice.confirm_gate import SessionState
 from app.voice.gateway import dispatch_tool
 from app.voice.local_intent import parse_command
 from app.voice.offline_stt import MAX_AUDIO_BYTES, SpeechUnavailable, model_ready, transcribe
+from app.voice.hindi_reply import HELP_HI, reply_hi
+from app.voice.local_tts import MAX_TTS_CHARS, VoiceUnavailable, hindi_voice_ready, synthesize_hindi
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/assistant", tags=["offline assistant"])
@@ -22,6 +24,10 @@ router = APIRouter(prefix="/api/assistant", tags=["offline assistant"])
 
 class CommandRequest(BaseModel):
     text: str = Field(min_length=1, max_length=600)
+
+
+class SpeakRequest(BaseModel):
+    text: str = Field(min_length=1, max_length=MAX_TTS_CHARS)
 
 
 def _money(value) -> str:
@@ -75,7 +81,19 @@ def reply_for(tool: str, result: dict, follow_up: str | None = None) -> str:
 async def status():
     return {"mode": "offline", "speech_ready": model_ready(), "typed_commands": True,
             "speech_model": f"Whisper {settings.offline_model_size.title()}",
-            "speech_model_size": settings.offline_model_size, "beam_size": settings.offline_beam_size}
+            "speech_model_size": settings.offline_model_size, "beam_size": settings.offline_beam_size,
+            "hindi_voice_ready": hindi_voice_ready()}
+
+
+@router.post("/speak")
+async def speak_hindi(body: SpeakRequest):
+    try:
+        audio = await run_in_threadpool(synthesize_hindi, body.text)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    except VoiceUnavailable as exc:
+        raise HTTPException(503, str(exc)) from exc
+    return Response(audio, media_type="audio/wav", headers={"Cache-Control": "no-store"})
 
 
 @router.post("/transcribe")
@@ -106,9 +124,10 @@ async def command(body: CommandRequest, request: Request):
     try:
         parsed = parse_command(body.text)
     except ValueError as exc:
-        return {"tool": None, "result": {"status": "clarify"}, "reply": str(exc)}
+        return {"tool": None, "result": {"status": "clarify"}, "reply": str(exc), "reply_hi": HELP_HI}
     token = request.cookies.get(COOKIE, "")
     # Session ID stays scoped to this signed-in operator without exposing cookie.
     session = SessionState(id="local_" + hashlib.sha256(token.encode()).hexdigest()[:32])
     result = await dispatch_tool(session, parsed.tool, parsed.args)
-    return {"tool": parsed.tool, "result": result, "reply": reply_for(parsed.tool, result, parsed.after_stock)}
+    return {"tool": parsed.tool, "result": result, "reply": reply_for(parsed.tool, result, parsed.after_stock),
+            "reply_hi": reply_hi(parsed.tool, result, parsed.after_stock)}

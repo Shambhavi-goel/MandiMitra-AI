@@ -10,6 +10,7 @@ from typing import Any
 from psycopg import AsyncConnection
 
 from app.config import settings
+from app.voice.retail_vocab import product_query, READ_ONLY_REPAIRS
 
 ACCEPT_THRESHOLD = 0.55
 MARGIN = 0.15
@@ -67,9 +68,32 @@ async def resolve_product(
     query: str,
     context_ids: set[int] | None = None,
     shop_id: int | None = None,
+    *,
+    read_only: bool = False,
 ) -> Resolution:
     shop = shop_id or settings.shop_id
-    q = _normalise(query)
+    cleaned = product_query(query, read_only=read_only)
+    # Unclear observed ASR error cannot be used to propose a write. Return
+    # clarification rather than let a fuzzy match guess the item.
+    if not read_only and cleaned in READ_ONLY_REPAIRS:
+        return Resolution("not_found")
+    q = _normalise(cleaned)
+
+    # Generic categories with multiple brands must remain ambiguous, even when
+    # one brand happens to own the short alias "atta" or "tel".
+    category = ("%wheat flour%" if q in {"atta", "ata", "flour", "wheat flour", "gehu atta", "gehu ata"}
+                else "%oil%" if q in {"oil", "tel"} else None)
+    if category:
+        category_rows = await conn.execute(
+            """SELECT id, name, unit, price_paise, stock_qty, reorder_threshold,
+                      supplier_id, cost_paise, 1.0 AS score
+                 FROM products WHERE shop_id = %s AND lower(name) LIKE %s
+                 ORDER BY name LIMIT 5""",
+            (shop, category),
+        )
+        category_candidates = [dict(r) for r in await category_rows.fetchall()]
+        if len(category_candidates) > 1:
+            return Resolution("ambiguous", candidates=category_candidates)
 
     rows = await conn.execute(
         """
@@ -77,7 +101,9 @@ async def resolve_product(
                p.reorder_threshold, p.supplier_id, p.cost_paise,
                GREATEST(
                    similarity(lower(p.name), %(q)s),
-                   COALESCE((SELECT MAX(similarity(lower(a), %(q)s))
+                   similarity(regexp_replace(lower(p.name), %(vowels)s, %(replacement)s, 'g'), %(q)s),
+                   COALESCE((SELECT MAX(GREATEST(similarity(lower(a), %(q)s),
+                                                similarity(regexp_replace(lower(a), %(vowels)s, %(replacement)s, 'g'), %(q)s)))
                              FROM unnest(p.aliases) a), 0)
                ) AS score
         FROM products p
@@ -85,7 +111,7 @@ async def resolve_product(
         ORDER BY score DESC
         LIMIT 5
         """,
-        {"q": q, "shop": shop},
+        {"q": q, "shop": shop, "vowels": r"([aeiou])\1+", "replacement": r"\1"},
     )
     candidates = [dict(r) for r in await rows.fetchall()]
     return decide(candidates, context_ids)

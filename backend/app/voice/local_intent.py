@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 import re
 import unicodedata
+from app.voice.retail_vocab import PRODUCT_WORDS_HI
 
 HELP = (
     "Try: Stock of rice; Reorder mustard oil; Sell 2 kg rice to Ramesh Kumar; "
@@ -18,6 +19,7 @@ HELP = (
 # Translate only vocabulary deliberately supported by this prototype; unknown
 # names are left intact and handled by the resolver, never silently guessed.
 HINDI = {
+    **PRODUCT_WORDS_HI,
     "आज का हिसाब": "aaj ka hisaab", "आज की बिक्री": "aaj ki sale",
     "बकाया राशि": "balance", "कितना बचा हुआ है": "kitna bacha hai",
     "कितना बचा है": "kitna bacha hai", "कितना बचा": "kitna bacha",

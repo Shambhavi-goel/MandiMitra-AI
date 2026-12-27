@@ -29,6 +29,8 @@ async def test_local_assistant_auth_and_transcription_review(monkeypatch):
         assert dispatched == []
         response = await client.post("/api/assistant/command", json={"text":transcription.json()["text"]})
         assert response.json()["result"]["stock_qty"] == 45
+        assert "45 किलो" in response.json()["reply_hi"]
         assert dispatched == ["get_stock"]
         refusal = await client.post("/api/assistant/command", json={"text":"haan"})
         assert refusal.json()["result"]["status"] == "clarify"
+        assert "पुष्टि" in refusal.json()["reply_hi"]
