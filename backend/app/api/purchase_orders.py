@@ -29,18 +29,17 @@ async def get_po(po_id: int):
 
 @router.post("/{po_id}/approve")
 async def approve_po(po_id: int):
-    """Manual approve from dashboard."""
-    async with get_conn() as conn:
-        row = await (await conn.execute(
-            "SELECT * FROM purchase_orders WHERE id = %s AND shop_id = %s",
-            (po_id, settings.shop_id),
-        )).fetchone()
-        if not row:
-            raise HTTPException(404, "Purchase order not found")
-        if dict(row)["status"] != "draft":
-            raise HTTPException(400, f"PO is already {dict(row)['status']}")
-        await conn.execute(
-            "UPDATE purchase_orders SET status = 'approved', approved_at = now() WHERE id = %s",
-            (po_id,),
-        )
-    return {"status": "approved", "po_id": po_id}
+    """Explicit dashboard approval; use the same proposal, commit and verification path."""
+    from app.voice.confirm_gate import SessionState
+    from app.voice.gateway import dispatch_tool
+    from uuid import uuid4
+
+    session = SessionState(id="dashboard_" + uuid4().hex)
+    proposal = await dispatch_tool(session, "propose_purchase_order", {"draft_po_id": po_id})
+    if proposal.get("status") != "needs_confirmation":
+        raise HTTPException(409, proposal.get("detail", proposal["status"]))
+    receipt = await dispatch_tool(session, "confirm_action", {"token": proposal["token"]},
+                                  dashboard_approval=True)
+    if receipt.get("status") != "committed":
+        raise HTTPException(409, receipt.get("reason", receipt["status"]))
+    return receipt

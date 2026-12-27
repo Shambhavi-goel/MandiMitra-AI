@@ -10,6 +10,7 @@ from psycopg import AsyncConnection
 from app.config import settings
 from app.services import pending as pending_svc
 from app.services.inventory import get_stock_info
+from app.services.resolver import parse_qty
 
 
 async def suggest_reorder(
@@ -157,12 +158,20 @@ async def propose_purchase_order(
     items = [dict(i) for i in items]
 
     supplier = await (await conn.execute(
-        "SELECT name FROM suppliers WHERE id = %s", (po["supplier_id"],)
+        "SELECT name, min_order_value_paise FROM suppliers WHERE id = %s AND shop_id = %s", (po["supplier_id"], settings.shop_id)
     )).fetchone()
     supplier_name = supplier["name"] if supplier else "Unknown"
 
     # Apply qty override if provided
-    if qty is not None and len(items) == 1:
+    if qty is not None:
+        if len(items) != 1:
+            return {"status": "error", "detail": "Quantity override requires a single-item draft"}
+        try:
+            qty = parse_qty(qty)
+        except (TypeError, ValueError):
+            return {"status": "invalid_quantity", "detail": "Please specify a positive quantity"}
+        if items[0]["unit"] in {"packet", "piece", "bottle"} and not qty.is_integer():
+            return {"status": "invalid_quantity", "detail": "Specify whole units"}
         items[0]["qty"] = qty
         items[0]["line_total_paise"] = round(qty * items[0]["unit_cost_paise"])
         total_paise = items[0]["line_total_paise"]
@@ -171,11 +180,13 @@ async def propose_purchase_order(
             round(float(i["qty"]) * i["unit_cost_paise"]) for i in items
         )
 
+    if not supplier or total_paise < supplier["min_order_value_paise"]:
+        return {"status": "below_supplier_minimum", "detail": "Order total is below the supplier minimum; adjust the draft quantity"}
     items_str = ", ".join(
         f"{i['product_name']} {i['qty']} {i['unit']}" for i in items
     )
     summary = (
-        f"Purchase order: {supplier_name}, {items_str}, total Rs {total_paise // 100}"
+        f"Purchase order: {supplier_name}, {items_str}, total Rs {total_paise / 100:.2f}"
     )
 
     payload = {
@@ -217,14 +228,24 @@ async def commit_purchase_order(
         p = json.loads(p)
 
     async with conn.transaction():
-        await conn.execute(
+        row = await (await conn.execute(
             """
             UPDATE purchase_orders
             SET status = 'approved', approved_at = now(), total_paise = %s
-            WHERE id = %s
+            WHERE id = %s AND shop_id = %s AND status = 'draft'
+            RETURNING id
             """,
-            (p["total_paise"], p["po_id"]),
-        )
+            (p["total_paise"], p["po_id"], settings.shop_id),
+        )).fetchone()
+        if not row:
+            raise ValueError("Purchase order is no longer a draft")
+        for item in p["items"]:
+            updated = await conn.execute(
+                "UPDATE purchase_order_items SET qty = %s WHERE po_id = %s AND product_id = %s AND unit_cost_paise = %s",
+                (item["qty"], p["po_id"], item["product_id"], item["unit_cost_paise"]),
+            )
+            if updated.rowcount != 1:
+                raise ValueError("Purchase order items changed; propose again")
         await pending_svc.mark_committed(conn, pa["token"])
 
     return {
@@ -234,7 +255,7 @@ async def commit_purchase_order(
         "total_rupees": p["total_paise"] / 100,
         "items": p["items"],
         "say": (
-            f"Ho gaya. {p['supplier_name']} ko purchase order place ho gaya, "
+            f"Ho gaya. {p['supplier_name']} ka purchase order approve ho gaya (supplier ko bheja nahi gaya), "
             f"total Rs {p['total_paise'] // 100}."
         ),
     }

@@ -21,7 +21,7 @@ const STATE_COLORS: Record<string, string> = {
 }
 
 export default function MicPanel() {
-  const { state, start, stop, transcripts, lastLatencyMs } = useVoice()
+  const { state, start, stop, transcripts, lastLatencyMs, error } = useVoice()
   const isActive = state !== 'idle' && state !== 'error'
 
   const handleToggle = () => {
@@ -67,6 +67,8 @@ export default function MicPanel() {
           {STATE_LABELS[state]}
         </span>
       </div>
+
+      {error && <p role="alert" className="text-sm text-red-700 bg-red-50 rounded-lg p-3 mb-2">{error}</p>}
 
       {/* Live transcript */}
       <div className="border-t pt-3 mt-2">

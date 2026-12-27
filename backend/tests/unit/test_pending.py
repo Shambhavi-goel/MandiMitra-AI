@@ -22,3 +22,15 @@ class TestFingerprint:
     def test_hash_is_32_chars(self):
         h = compute_fingerprint("sale", {})
         assert len(h) == 32
+
+
+def test_repayment_fingerprint_ignores_changed_balance():
+    first = {"customer_id": 2, "amount_paise": 30000, "balance_before_paise": 75000}
+    second = {**first, "balance_before_paise": 45000}
+    assert compute_fingerprint("repayment", first) == compute_fingerprint("repayment", second)
+
+
+def test_sale_fingerprint_ignores_item_order():
+    a = {"product_id": 1, "qty": 2, "price_paise": 100}
+    b = {"product_id": 2, "qty": 1, "price_paise": 200}
+    assert compute_fingerprint("sale", {"items": [a, b]}) == compute_fingerprint("sale", {"items": [b, a]})

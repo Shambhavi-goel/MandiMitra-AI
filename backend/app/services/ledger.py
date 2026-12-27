@@ -10,6 +10,7 @@ from psycopg import AsyncConnection
 from app.config import settings
 from app.services import pending as pending_svc
 from app.services.resolver import resolve_customer
+from app.services.validation import to_paise
 
 
 def _idem_key(token: str) -> str:
@@ -76,7 +77,10 @@ async def propose_repayment(
     amount_rupees: float,
     context_customer_ids: set[int] | None = None,
 ) -> dict[str, Any]:
-    amount_paise = round(amount_rupees * 100)
+    try:
+        amount_paise = to_paise(amount_rupees)
+    except ValueError as exc:
+        return {"status": "error", "detail": str(exc)}
 
     if amount_paise <= 0:
         return {"status": "error", "detail": "Amount must be greater than zero"}
@@ -159,17 +163,27 @@ async def commit_repayment(conn: AsyncConnection, pa: dict, session_id: str) -> 
     async with conn.transaction():
         # Lock the customer row
         cust = await (await conn.execute(
-            "SELECT id, name, balance_paise FROM customers WHERE id = %s FOR UPDATE",
-            (p["customer_id"],),
+            "SELECT id, name, balance_paise FROM customers WHERE id = %s AND shop_id = %s FOR UPDATE",
+            (p["customer_id"], settings.shop_id),
         )).fetchone()
 
         if cust is None:
             raise ValueError("Customer not found")
 
+        existing = await (await conn.execute(
+            "SELECT id, balance_after_paise FROM ledger_entries WHERE idempotency_key = %s",
+            (idem_key,),
+        )).fetchone()
+        if existing:
+            return {"status": "committed", "idempotent_replay": True,
+                    "ledger_id": existing["id"], "balance_after_rupees": existing["balance_after_paise"] / 100}
+
         # Recompute balance from locked row
         balance_before = cust["balance_paise"]
         amount_paise = p["amount_paise"]
 
+        if balance_before != p["balance_before_paise"]:
+            raise ValueError("Balance changed since read-back; propose the repayment again")
         if amount_paise > balance_before:
             raise ValueError(
                 f"Amount Rs {amount_paise / 100} exceeds current balance Rs {balance_before / 100}"
@@ -182,12 +196,12 @@ async def commit_repayment(conn: AsyncConnection, pa: dict, session_id: str) -> 
             (balance_after, p["customer_id"]),
         )).fetchone()
 
-        await conn.execute(
+        entry = await (await conn.execute(
             """
             INSERT INTO ledger_entries
               (shop_id, customer_id, kind, amount_paise, balance_after_paise, idempotency_key)
             VALUES (%s, %s, 'repayment', %s, %s, %s)
-            ON CONFLICT (idempotency_key) DO NOTHING
+            RETURNING id
             """,
             (
                 settings.shop_id,
@@ -196,12 +210,13 @@ async def commit_repayment(conn: AsyncConnection, pa: dict, session_id: str) -> 
                 new_bal["balance_paise"],
                 idem_key,
             ),
-        )
+        )).fetchone()
 
         await pending_svc.mark_committed(conn, pa["token"])
 
     return {
         "status": "committed",
+        "ledger_id": entry["id"],
         "customer": p["customer_name"],
         "amount_rupees": amount_paise / 100,
         "balance_before_rupees": balance_before / 100,

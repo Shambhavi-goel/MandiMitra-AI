@@ -21,7 +21,7 @@ async def list_sales(
                 SELECT s.*, c.name AS customer_name
                 FROM sales s
                 LEFT JOIN customers c ON c.id = s.customer_id
-                WHERE s.shop_id = %s AND s.created_at::date = %s
+                WHERE s.shop_id = %s AND (s.created_at AT TIME ZONE 'Asia/Kolkata')::date = %s
                 ORDER BY s.created_at DESC
                 LIMIT %s
                 """,

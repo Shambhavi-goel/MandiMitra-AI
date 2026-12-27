@@ -21,8 +21,12 @@ export default function PurchaseOrders() {
   })
 
   const approveMutation = useMutation({
-    mutationFn: (poId: number) =>
-      fetch(`/api/purchase-orders/${poId}/approve`, { method: 'POST' }).then(r => r.json()),
+    mutationFn: async (poId: number) => {
+      const response = await fetch(`/api/purchase-orders/${poId}/approve`, { method: 'POST' })
+      const result = await response.json()
+      if (!response.ok) throw new Error(result.detail ?? 'Approval failed')
+      return result
+    },
     onSuccess: () => queryClient.invalidateQueries({ queryKey: ['purchase-orders'] }),
   })
 
@@ -32,6 +36,7 @@ export default function PurchaseOrders() {
 
       {isLoading && <div className="text-gray-500">Loading…</div>}
 
+      {approveMutation.isError && <p role="alert" className="text-red-700 mb-3">{approveMutation.error.message}</p>}
       <div className="space-y-3">
         {pos?.map((po: any) => (
           <div key={po.id} className="card">
@@ -47,7 +52,8 @@ export default function PurchaseOrders() {
                 <div className="font-bold">{fmt(po.total_paise)}</div>
                 {po.status === 'draft' && (
                   <button
-                    onClick={() => approveMutation.mutate(po.id)}
+                    disabled={approveMutation.isPending}
+                    onClick={() => { if (window.confirm(`Approve PO #${po.id} for ${fmt(po.total_paise)}? This records approval locally, not a supplier order.`)) approveMutation.mutate(po.id) }}
                     className="mt-1 text-xs bg-green-500 hover:bg-green-600 text-white px-3 py-1 rounded-lg"
                   >
                     Approve

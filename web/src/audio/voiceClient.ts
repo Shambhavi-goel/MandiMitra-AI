@@ -71,6 +71,7 @@ export class VoiceClient {
       this.ws.onclose = () => {
         this.callbacks.onStateChange('idle')
         this.stopCapture()
+        this.player.flush()
       }
       this.ws.onerror = () => {
         this.callbacks.onError('WebSocket error')
@@ -91,7 +92,7 @@ export class VoiceClient {
       .getSettings().sampleRate ?? 44100
 
     this.audioCtx = new AudioContext({ sampleRate: nativeRate })
-    await this.audioCtx.audioWorklet.addModule('/src/audio/worklet-capture.js')
+    await this.audioCtx.audioWorklet.addModule(new URL('./worklet-capture.js', import.meta.url).href)
 
     this.workletNode = new AudioWorkletNode(this.audioCtx, 'capture')
     this.workletNode.port.onmessage = (e: MessageEvent<ArrayBuffer>) => {
@@ -137,6 +138,10 @@ export class VoiceClient {
           this.callbacks.onStateChange('thinking')
           this.userSpeechStartTs = this.userSpeechStartTs || Date.now()
         }
+      } else if (msg.type === 'turn_complete') {
+        this.callbacks.onStateChange('listening')
+      } else if (msg.type === 'control_result') {
+        this.callbacks.onToolResult({ tool: msg.action, result: msg.result })
       } else if (msg.type === 'tool_result') {
         this.callbacks.onToolResult({ tool: msg.tool, result: msg.result })
         this.callbacks.onStateChange('thinking')

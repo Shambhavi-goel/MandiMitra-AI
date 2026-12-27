@@ -73,3 +73,29 @@ class TestRegexes:
     def test_negate_matches(self):
         for word in ["nahi", "no", "cancel", "ruko", "stop", "galat"]:
             assert NEGATE.search(word), f"NEGATE should match '{word}'"
+
+
+@pytest.mark.parametrize("text", ["maybe", "yes, change it to 3", "okay add another packet", "background speech", "haan nahi", "हाँ लेकिन 2 किलो"])
+def test_does_not_treat_uncertain_or_correcting_reply_as_approval(text):
+    session = make_session_with_pending(with_affirm=False)
+    session.on_user_text(text)
+    assert not gate_allows(session, "pa_test")[0]
+
+
+@pytest.mark.parametrize("text", ["हाँ", "हां कर दो", "yes please", "haan kar do", "ठीक है"])
+def test_explicit_hindi_and_hinglish_confirmation(text):
+    session = make_session_with_pending(with_affirm=False)
+    session.on_user_text(text)
+    assert gate_allows(session, "pa_test")[0]
+
+
+def test_read_back_must_be_completed_not_just_transcription_fragment():
+    session = make_session_with_pending(with_affirm=True)
+    pending = session.pending["pa_test"]
+    pending.read_back_done_ts = None
+    session.on_model_text("Rice")
+    assert gate_allows(session, "pa_test") == (False, "read_back_incomplete")
+    session.finish_model_turn()
+    assert not gate_allows(session, "pa_test")[0]
+    session.on_user_text("haan")
+    assert gate_allows(session, "pa_test")[0]

@@ -92,3 +92,9 @@ class TestParseQty:
 
     def test_string_number(self):
         assert parse_qty("4") == 4.0
+
+
+@pytest.mark.parametrize("qty", [None, False, -1, 0, "unknown", "nan", "inf", 0.0001])
+def test_invalid_quantities_never_default_to_one(qty):
+    with pytest.raises(ValueError):
+        parse_qty(qty)

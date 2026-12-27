@@ -29,7 +29,7 @@ from app.services.procurement import (
 from app.services.resolver import resolve_customer, resolve_product
 from app.services.sales import commit_sale, propose_sale
 from app.services.summary import get_daily_summary, get_top_debtors
-from app.services.verify import verify_repayment, verify_sale
+from app.services.verify import verify_repayment, verify_sale, verify_purchase_order
 from app.voice.confirm_gate import SessionState, gate_allows
 from app.voice.events import broadcast
 from app.voice.prompt import SYSTEM_PROMPT
@@ -72,46 +72,46 @@ async def _log_action(
             status, verified, latency_ms,
         ),
     )
-    await broadcast("action_log", {
-        "session_id": session_id,
-        "tool": tool,
-        "status": status,
-        "latency_ms": latency_ms,
-        "verified": verified,
-    })
 
 
 async def dispatch_tool(
     session: SessionState,
     tool_name: str,
     args: dict[str, Any],
+    *,
+    dashboard_approval: bool = False,
 ) -> dict[str, Any]:
-    """Route a Gemini tool call to the appropriate service and return the result."""
+    """Execute and audit atomically. Broadcast only after the database commits.
+
+    dashboard_approval is a trusted HTTP/UI path, never a model tool argument.
+    """
     t0 = time.monotonic()
+    events = []
 
-    async with get_conn() as conn:
-        try:
-            result = await _run_tool(session, conn, tool_name, args)
+    async def emit(kind, data):
+        events.append((kind, data))
+
+    try:
+        async with get_conn() as conn:
+            try:
+                async with conn.transaction():
+                    result = await _run_tool(session, conn, tool_name, args, emit, dashboard_approval)
+            except Exception:
+                logger.exception("Tool %s failed", tool_name)
+                events.clear()
+                result = {"status": "failed", "reason": "Transaction failed or records changed. No changes saved."}
             status = result.get("status", "ok")
-            verified = result.get("verified")
-        except Exception as exc:
-            logger.exception("Tool %s failed", tool_name)
-            result = {"status": "failed", "reason": str(exc)}
-            status = "error"
-            verified = None
+            latency_ms = int((time.monotonic() - t0) * 1000)
+            await _log_action(conn, session.id, tool_name, args, result, status, result.get("verified"), latency_ms)
+    except Exception:
+        logger.exception("Database or audit unavailable")
+        return {"status": "failed", "reason": "Database unavailable; outcome could not be confirmed"}
 
-        latency_ms = int((time.monotonic() - t0) * 1000)
-        await _log_action(
-            conn,
-            session.id,
-            tool_name,
-            args,
-            result,
-            status,
-            verified,
-            latency_ms,
-        )
-
+    for kind, data in events:
+        await broadcast(kind, data)
+    await broadcast("action_log", {"session_id": session.id, "tool": tool_name,
+                                    "status": status, "latency_ms": latency_ms,
+                                    "verified": result.get("verified")})
     return result
 
 
@@ -120,6 +120,8 @@ async def _run_tool(
     conn,
     tool_name: str,
     args: dict,
+    emit,
+    dashboard_approval: bool,
 ) -> dict:
     shop_id = settings.shop_id
 
@@ -238,7 +240,8 @@ async def _run_tool(
             pa_state = await pending_svc.get_pending(conn, token)
             if pa_state:
                 from app.voice.confirm_gate import PendingState
-                from datetime import datetime
+                session.pending.clear()
+                session.model_spoke = False
                 session.pending[token] = PendingState(
                     token=token,
                     action_type="sale",
@@ -246,9 +249,11 @@ async def _run_tool(
                     proposed_at=pa_state["proposed_at"],
                     expires_at=pa_state["expires_at"],
                 )
-            await broadcast("pending_created", {
+            await emit("pending_created", {
                 "token": token,
                 "summary": result["summary"],
+                "session_id": session.id,
+                "expires_at": pa_state["expires_at"].isoformat(),
                 "action_type": "sale",
             })
         return result
@@ -266,6 +271,8 @@ async def _run_tool(
             pa_state = await pending_svc.get_pending(conn, token)
             if pa_state:
                 from app.voice.confirm_gate import PendingState
+                session.pending.clear()
+                session.model_spoke = False
                 session.pending[token] = PendingState(
                     token=token,
                     action_type="repayment",
@@ -273,9 +280,11 @@ async def _run_tool(
                     proposed_at=pa_state["proposed_at"],
                     expires_at=pa_state["expires_at"],
                 )
-            await broadcast("pending_created", {
+            await emit("pending_created", {
                 "token": token,
                 "summary": result["summary"],
+                "session_id": session.id,
+                "expires_at": pa_state["expires_at"].isoformat(),
                 "action_type": "repayment",
             })
         return result
@@ -306,6 +315,8 @@ async def _run_tool(
             pa_state = await pending_svc.get_pending(conn, token)
             if pa_state:
                 from app.voice.confirm_gate import PendingState
+                session.pending.clear()
+                session.model_spoke = False
                 session.pending[token] = PendingState(
                     token=token,
                     action_type="po",
@@ -313,85 +324,74 @@ async def _run_tool(
                     proposed_at=pa_state["proposed_at"],
                     expires_at=pa_state["expires_at"],
                 )
-            await broadcast("pending_created", {
+            await emit("pending_created", {
                 "token": token,
                 "summary": result["summary"],
+                "session_id": session.id,
+                "expires_at": pa_state["expires_at"].isoformat(),
                 "action_type": "po",
             })
         return result
 
     elif tool_name == "confirm_action":
         token = args["token"]
-        allowed, reason = gate_allows(session, token)
-        if not allowed:
-            return {"status": "rejected", "reason": reason}
+        if not dashboard_approval:
+            allowed, reason = gate_allows(session, token)
+            if not allowed:
+                return {"status": "rejected", "reason": reason}
 
-        pa = await pending_svc.get_pending(conn, token)
-        if pa is None:
-            return {"status": "rejected", "reason": "token_not_found"}
+        # Serialize confirmations/cancellations of each pending action.
+        pa = await pending_svc.get_pending(conn, token, lock=True)
+        if not pa or pa["session_id"] != session.id:
+            return {"status": "rejected", "reason": "unknown_token"}
         if pa["status"] != "pending":
             return {"status": "rejected", "reason": f"action_already_{pa['status']}"}
+        if pa["expires_at"] <= datetime.now(timezone.utc):
+            await pending_svc.expire_stale(conn)
+            return {"status": "rejected", "reason": "expired"}
 
         action_type = pa["action_type"]
-        receipt = None
-        verified = False
+        payload = json.loads(pa["payload"]) if isinstance(pa["payload"], str) else pa["payload"]
+        # Prevent identical proposals in different sessions racing to commit.
+        await conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 1))", (pa["fingerprint"],))
+        if await pending_svc.check_duplicate(conn, pa["fingerprint"], action_type):
+            await pending_svc.cancel_pending(conn, token)
+            session.pending.pop(token, None)
+            await emit("cancelled", {"token": token})
+            return {"status": "duplicate_suspected", "reason": "Identical transaction was recently recorded"}
 
         if action_type == "sale":
             receipt = await commit_sale(conn, pa, session.id)
-            if receipt.get("status") == "committed":
-                v = await verify_sale(
-                    conn, receipt["sale_id"],
-                    json.loads(pa["payload"]) if isinstance(pa["payload"], str) else pa["payload"],
-                )
-                verified = v["verified"]
-                receipt["verified"] = verified
-                await broadcast("committed", {
-                    "action_type": "sale",
-                    "token": token,
-                    "sale_id": receipt["sale_id"],
-                    "verified": verified,
-                })
-                await broadcast("stock_changed", {"shop_id": settings.shop_id})
-
+            verification = await verify_sale(conn, receipt["sale_id"], payload)
         elif action_type == "repayment":
             receipt = await commit_repayment(conn, pa, session.id)
-            if receipt.get("status") == "committed":
-                p = json.loads(pa["payload"]) if isinstance(pa["payload"], str) else pa["payload"]
-                v = await verify_repayment(
-                    conn,
-                    p["customer_id"],
-                    p["amount_paise"],
-                    p["balance_after_paise"],
-                )
-                verified = v["verified"]
-                receipt["verified"] = verified
-                await broadcast("committed", {
-                    "action_type": "repayment",
-                    "token": token,
-                    "verified": verified,
-                })
-
+            verification = await verify_repayment(
+                conn, payload["customer_id"], payload["amount_paise"],
+                payload["balance_after_paise"], receipt["ledger_id"],
+            )
         elif action_type == "po":
             receipt = await commit_purchase_order(conn, pa, session.id)
-            if receipt.get("status") == "committed":
-                verified = True
-                receipt["verified"] = verified
-                await broadcast("committed", {
-                    "action_type": "po",
-                    "token": token,
-                    "po_id": receipt.get("po_id"),
-                    "verified": verified,
-                })
+            verification = await verify_purchase_order(conn, payload)
+        else:
+            return {"status": "failed", "reason": "unknown_action_type"}
 
-        # Remove from session pending
+        if receipt.get("status") != "committed" or not verification["verified"]:
+            raise ValueError(f"Verification failed: {verification}")
+        receipt["verified"] = True
+        await emit("committed", {"token": token, "action_type": action_type, "verified": True})
+        if action_type == "sale":
+            await emit("stock_changed", {"shop_id": settings.shop_id})
         session.pending.pop(token, None)
-        return receipt or {"status": "failed", "reason": "unknown_action_type"}
+        return receipt
 
     elif tool_name == "cancel_action":
         token = args["token"]
+        pa = await pending_svc.get_pending(conn, token, lock=True)
+        if not pa or pa["session_id"] != session.id or pa["status"] != "pending":
+            return {"status": "rejected", "reason": "no_pending_action"}
         await pending_svc.cancel_pending(conn, token)
         session.pending.pop(token, None)
-        await broadcast("cancelled", {"token": token})
+        await emit("cancelled", {"token": token})
         return {"status": "cancelled"}
 
     elif tool_name == "get_daily_summary":
@@ -420,6 +420,11 @@ async def handle_voice_ws(websocket: WebSocket) -> None:
             "message": "google-genai package not installed on server",
         })
         await websocket.close()
+        return
+
+    if not settings.gemini_api_key or settings.gemini_api_key == "your_gemini_api_key_here":
+        await websocket.send_json({"type": "error", "message": "Set GEMINI_API_KEY on the server to enable voice."})
+        await websocket.close(code=1008)
         return
 
     client = genai.Client(api_key=settings.gemini_api_key)
@@ -453,8 +458,9 @@ async def handle_voice_ws(websocket: WebSocket) -> None:
                     except WebSocketDisconnect:
                         return
 
+                    if msg.get("type") == "websocket.disconnect":
+                        return
                     if "bytes" in msg and msg["bytes"]:
-                        session.user_end_ts = datetime.now(timezone.utc)
                         await live.send_realtime_input(
                             audio=gtypes.Blob(
                                 data=msg["bytes"],
@@ -466,73 +472,106 @@ async def handle_voice_ws(websocket: WebSocket) -> None:
                         await _handle_control(session, live, websocket, ctrl)
 
             async def gemini_to_speaker():
-                async for m in live.receive():
-                    sc = m.server_content
-                    if sc:
-                        if sc.interrupted:
-                            await websocket.send_json({"type": "interrupted"})
+                user_fragments = []
+                while True:
+                    async for m in live.receive():
+                        sc = m.server_content
+                        if sc:
+                            if sc.interrupted:
+                                session.model_spoke = False
+                                for token in list(session.pending):
+                                    await dispatch_tool(session, "cancel_action", {"token": token})
+                                await websocket.send_json({"type": "interrupted"})
 
-                        if sc.input_transcription and sc.input_transcription.text:
-                            text = sc.input_transcription.text
-                            session.on_user_text(text)
-                            await websocket.send_json({
-                                "type": "transcript",
-                                "role": "user",
-                                "text": text,
-                            })
-                            # Log voice turn
-                            async with get_conn() as conn:
-                                await conn.execute(
-                                    "INSERT INTO voice_turns (session_id, role, text, user_end_ts) "
-                                    "VALUES (%s, 'user', %s, %s)",
-                                    (session.id, text, session.user_end_ts),
+                            if sc.input_transcription:
+                                tr = sc.input_transcription
+                                if tr.text:
+                                    user_fragments.append(tr.text)
+                                if tr.finished:
+                                    text = "".join(user_fragments).strip()
+                                    user_fragments.clear()
+                                    if text:
+                                        session.on_user_text(text)
+                                        session.user_end_ts = datetime.now(timezone.utc)
+                                        session.first_audio_ts = None
+                                        await websocket.send_json({"type": "transcript", "role": "user", "text": text})
+                                        async with get_conn() as conn:
+                                            await conn.execute(
+                                                "INSERT INTO voice_turns (session_id, role, text, user_end_ts) VALUES (%s, 'user', %s, %s)",
+                                                (session.id, text, session.user_end_ts),
+                                            )
+
+                            if sc.output_transcription and sc.output_transcription.text:
+                                text = sc.output_transcription.text
+                                session.on_model_text(text)
+                                await websocket.send_json({
+                                    "type": "transcript",
+                                    "role": "assistant",
+                                    "text": text,
+                                })
+
+                            if sc.model_turn:
+                                for part in sc.model_turn.parts:
+                                    if part.inline_data:
+                                        if session.first_audio_ts is None:
+                                            session.mark_first_audio()
+                                            if session.user_turns:
+                                                async with get_conn() as conn:
+                                                    await conn.execute(
+                                                        "UPDATE voice_turns SET first_audio_ts = %s WHERE id = "
+                                                        "(SELECT id FROM voice_turns WHERE session_id = %s AND role = 'user' ORDER BY id DESC LIMIT 1) "
+                                                        "AND first_audio_ts IS NULL", (session.first_audio_ts, session.id),
+                                                    )
+                                        await websocket.send_bytes(part.inline_data.data)
+
+                            if sc.turn_complete:
+                                session.finish_model_turn()
+                                await websocket.send_json({"type": "turn_complete"})
+                                user_fragments.clear()
+
+                        if m.tool_call:
+                            responses = []
+                            for fc in m.tool_call.function_calls:
+                                tool_args = dict(fc.args or {})
+                                result = await dispatch_tool(session, fc.name, tool_args)
+                                responses.append(
+                                    gtypes.FunctionResponse(
+                                        id=fc.id,
+                                        name=fc.name,
+                                        response=result,
+                                    )
                                 )
+                                # Send tool result to dashboard
+                                await websocket.send_json({
+                                    "type": "tool_result",
+                                    "tool": fc.name,
+                                    "result": result,
+                                })
+                            await live.send_tool_response(function_responses=responses)
 
-                        if sc.output_transcription and sc.output_transcription.text:
-                            text = sc.output_transcription.text
-                            session.on_model_text(text)
-                            await websocket.send_json({
-                                "type": "transcript",
-                                "role": "assistant",
-                                "text": text,
-                            })
-
-                        if sc.model_turn:
-                            for part in sc.model_turn.parts:
-                                if part.inline_data:
-                                    if session.first_audio_ts is None:
-                                        session.mark_first_audio()
-                                    await websocket.send_bytes(part.inline_data.data)
-
-                    if m.tool_call:
-                        responses = []
-                        for fc in m.tool_call.function_calls:
-                            tool_args = dict(fc.args or {})
-                            result = await dispatch_tool(session, fc.name, tool_args)
-                            responses.append(
-                                gtypes.FunctionResponse(
-                                    id=fc.id,
-                                    name=fc.name,
-                                    response=result,
-                                )
-                            )
-                            # Send tool result to dashboard
-                            await websocket.send_json({
-                                "type": "tool_result",
-                                "tool": fc.name,
-                                "result": result,
-                            })
-                        await live.send_tool_response(function_responses=responses)
-
-            await asyncio.gather(mic_to_gemini(), gemini_to_speaker())
+            tasks = [asyncio.create_task(mic_to_gemini()), asyncio.create_task(gemini_to_speaker())]
+            try:
+                done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+                for task in done:
+                    task.result()
+            finally:
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
 
     except WebSocketDisconnect:
         logger.info("Voice WebSocket disconnected: %s", session.id)
     except Exception as exc:
         logger.exception("Voice gateway error: %s", exc)
         try:
-            await websocket.send_json({"type": "error", "message": str(exc)})
+            await websocket.send_json({"type": "error", "message": "Voice service unavailable. Check the server configuration."})
         except Exception:
+            pass
+    finally:
+        await client.aio.aclose()
+        try:
+            await websocket.close()
+        except (RuntimeError, WebSocketDisconnect):
             pass
 
 
@@ -543,9 +582,7 @@ async def _handle_control(session: SessionState, live, websocket: WebSocket, ctr
     if ctrl_type == "approve":
         token = ctrl.get("token")
         if token:
-            # Inject a fake affirmative turn so the gate passes
-            session.on_user_text("haan kar do")
-            result = await dispatch_tool(session, "confirm_action", {"token": token})
+            result = await dispatch_tool(session, "confirm_action", {"token": token}, dashboard_approval=True)
             await websocket.send_json({"type": "control_result", "action": "approve", "result": result})
 
     elif ctrl_type == "reject":

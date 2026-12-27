@@ -87,15 +87,15 @@ export default function Dashboard() {
             <div className="card">
               <div className="flex items-center gap-2 text-gray-500 text-xs mb-1">
                 <AlertTriangle className="w-3.5 h-3.5" />
-                Response Latency
+                Voice Response Latency
               </div>
               <div className="text-2xl font-bold text-gray-900">
-                {metrics?.latency?.median_ms != null
-                  ? `${Math.round(metrics.latency.median_ms)}ms`
+                {metrics?.voice_latency?.median_ms != null
+                  ? `${Math.round(metrics.voice_latency.median_ms)}ms`
                   : '—'}
               </div>
               <div className="text-xs text-gray-500 mt-1">
-                p95: {metrics?.latency?.p95_ms != null ? `${Math.round(metrics.latency.p95_ms)}ms` : '—'}
+                p95: {metrics?.voice_latency?.p95_ms != null ? `${Math.round(metrics.voice_latency.p95_ms)}ms` : '—'}
               </div>
             </div>
           </div>

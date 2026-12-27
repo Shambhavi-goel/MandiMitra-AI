@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Optional
@@ -36,6 +37,7 @@ class SessionState:
     recent_customer_ids: list[int] = field(default_factory=list)
     user_end_ts: Optional[datetime] = None
     first_audio_ts: Optional[datetime] = None
+    model_spoke: bool = False
 
     def on_user_text(self, text: str) -> None:
         self.user_turns.append({"text": text, "ts": datetime.now(timezone.utc)})
@@ -44,10 +46,17 @@ class SessionState:
             self.user_turns = self.user_turns[-10:]
 
     def on_model_text(self, text: str) -> None:
-        """Mark that the model has finished its read-back."""
-        for token, state in list(self.pending.items()):
-            if state.read_back_done_ts is None:
-                state.read_back_done_ts = datetime.now(timezone.utc)
+        """Collect output transcription; fragments alone do not complete read-back."""
+        if text.strip():
+            self.model_spoke = True
+
+    def finish_model_turn(self) -> None:
+        """Only an uninterrupted, completed model turn can open the voice gate."""
+        if self.model_spoke:
+            for state in self.pending.values():
+                if state.read_back_done_ts is None:
+                    state.read_back_done_ts = datetime.now(timezone.utc)
+        self.model_spoke = False
 
     def mark_first_audio(self) -> None:
         self.first_audio_ts = datetime.now(timezone.utc)
@@ -85,22 +94,31 @@ def gate_allows(session: SessionState, token: str) -> tuple[bool, str]:
     if now > state.expires_at:
         return False, "expired"
 
-    read_back_ts = state.read_back_done_ts or state.proposed_at
+    if state.read_back_done_ts is None:
+        return False, "read_back_incomplete"
+
+    read_back_ts = state.read_back_done_ts
     turns_after = session.user_turns_after(read_back_ts)
 
     if not turns_after:
         return False, "no_user_reply_yet"
 
-    last = turns_after[-1]["text"]
-    if NEGATE.search(last):
+    last = unicodedata.normalize("NFKC", turns_after[-1]["text"]).casefold().strip()
+    if NEGATE.search(last) or any(word in last for word in ("नहीं", "नही", "मत", "रुको", "गलत")):
         return False, "user_negated"
 
-    if AFFIRM.search(last):
+    # A complete, explicit approval only — not "yes, make that 3 kilos",
+    # background speech, or an unrelated instruction containing "okay".
+    last = re.sub(r"[.,!?।]+", " ", last)
+    last = " ".join(last.split())
+    accepted = (
+        r"(?:(?:haan|han|ha|haa|yes|yeah|yep|ok|okay|theek|thik|sahi|bilkul|zaroor)"
+        r"(?: ji)?(?: (?:kar do|karo|confirm|approve|go ahead|please do))?"
+        r"|(?:kar do|karo|confirm|approve|go ahead|yes please)"
+        r"|(?:हाँ|हां|हा|जी|ठीक है|बिल्कुल)(?: जी)?(?: (?:कर दो|करो|कन्फर्म करो))?"
+        r"|(?:कर दो|करो|जी हाँ|जी हां))"
+    )
+    if re.fullmatch(accepted, last):
         return True, "ok"
-
-    # Fallback: if there's any user turn after the proposal and no negation, allow it.
-    # This handles cases where transcription didn't capture 'haan' cleanly.
-    if len(turns_after) >= 1:
-        return True, "ok_implicit"
 
     return False, "no_affirmation"

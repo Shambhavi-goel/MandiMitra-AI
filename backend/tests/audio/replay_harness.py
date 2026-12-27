@@ -14,6 +14,8 @@ Requires:
 import argparse
 import asyncio
 import json
+import os
+import httpx
 import struct
 import sys
 import wave
@@ -69,7 +71,12 @@ async def replay(wav_path: str, session_id: str, ws_url: str, follow_up_text: st
     pcm_data = read_wav_as_pcm16(wav_path)
     print(f"Loaded {len(pcm_data)} bytes ({len(pcm_data) / 32000:.1f}s of audio)")
 
-    async with websockets.connect(ws_url) as ws:
+    base_url = ws_url.replace("wss://", "https://").replace("ws://", "http://").split("/ws/voice")[0]
+    async with httpx.AsyncClient() as client:
+        response = await client.post(base_url + "/api/session/login", json={"pin": os.environ.get("DEMO_PIN", "1234")})
+        response.raise_for_status()
+        token = client.cookies["mandimitra_session"]
+    async with websockets.connect(ws_url, additional_headers={"Cookie": f"mandimitra_session={token}"}) as ws:
         # Send audio in chunks
         async def send_audio():
             for i in range(0, len(pcm_data), CHUNK_BYTES):

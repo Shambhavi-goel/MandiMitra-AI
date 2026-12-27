@@ -38,6 +38,19 @@ async def get_metrics():
         )).fetchone()
         latency = dict(latency) if latency else {}
 
+        voice_latency = await (await conn.execute(
+            """
+            SELECT PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY
+                       EXTRACT(EPOCH FROM (first_audio_ts - user_end_ts)) * 1000) AS median_ms,
+                   PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY
+                       EXTRACT(EPOCH FROM (first_audio_ts - user_end_ts)) * 1000) AS p95_ms,
+                   COUNT(*) AS sampled_turns
+            FROM voice_turns
+            WHERE first_audio_ts >= user_end_ts
+              AND created_at > now() - interval '24 hours'
+            """
+        )).fetchone()
+
         # Status counts
         status_counts = await (await conn.execute(
             """
@@ -54,7 +67,7 @@ async def get_metrics():
             """
             SELECT
                 COUNT(*) FILTER (WHERE verified = true) AS verified_count,
-                COUNT(*) FILTER (WHERE verified IS NOT NULL) AS total_verified
+                COUNT(*) FILTER (WHERE status = 'committed' AND tool = 'confirm_action') AS total_verified
             FROM action_log
             WHERE created_at > now() - interval '24 hours'
             """
@@ -65,8 +78,8 @@ async def get_metrics():
         completion = await (await conn.execute(
             """
             SELECT
-                COUNT(*) FILTER (WHERE status = 'ok' AND tool LIKE 'confirm%') AS committed,
-                COUNT(*) FILTER (WHERE status IN ('error', 'rejected')) AS failed,
+                COUNT(*) FILTER (WHERE status = 'committed' AND tool = 'confirm_action') AS committed,
+                COUNT(*) FILTER (WHERE tool = 'confirm_action' AND status IN ('failed', 'error', 'rejected', 'duplicate_suspected')) AS failed,
                 COUNT(*) AS total_writes
             FROM action_log
             WHERE tool IN ('confirm_action', 'propose_sale', 'propose_repayment', 'propose_purchase_order')
@@ -94,6 +107,7 @@ async def get_metrics():
             "avg_ms": latency.get("avg_ms"),
             "total_calls": latency.get("total_calls"),
         },
+        "voice_latency": dict(voice_latency),
         "status_counts": status_counts,
         "completion_rate": completion_rate,
         "verification_rate": verification_rate,

@@ -17,9 +17,9 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-@pytest.fixture(scope="module")
+@pytest.fixture
 async def db_conn():
-    """Module-scoped DB connection for scenario tests."""
+    """Per-test connection and pool in the same asyncio event loop."""
     from app.db import init_pool, close_pool, get_conn
     await init_pool()
     async with get_conn() as conn:
@@ -47,6 +47,7 @@ async def reset_db(db_conn):
         RESTART IDENTITY CASCADE
     """)
     await db_conn.execute(seed_sql)
+    await db_conn.commit()
 
 
 class TestWorkflowA:
@@ -92,7 +93,7 @@ class TestWorkflowA:
             db_conn,
             session_id="test-sess-02",
             items_raw=[{"product": "chawal", "qty": 1}],
-            customer="Ramesh",
+            customer="Ramesh Kumar",
             credit_rupees=60,
         )
         assert result["status"] == "needs_confirmation"
@@ -131,7 +132,7 @@ class TestWorkflowA:
         result = await propose_sale(
             db_conn,
             session_id="test-sess-04",
-            items_raw=[{"product": "xyzzy_product_does_not_exist"}],
+            items_raw=[{"product": "xyzzy_product_does_not_exist", "qty": 1}],
         )
         assert result["status"] == "not_found"
 
@@ -248,3 +249,134 @@ class TestExceptionMatrix:
         )
         assert result["status"] == "needs_confirmation"
         assert "Rs 650" in result["summary"] or "650" in result["summary"]
+
+
+class TestDispatcherSafety:
+    """Exercise the actual gateway with a real database but no model or API key."""
+
+    async def _proposal(self, session, tool, args):
+        from app.voice.gateway import dispatch_tool
+        result = await dispatch_tool(session, tool, args)
+        assert result["status"] == "needs_confirmation", result
+        return result["token"]
+
+    async def _approve(self, session, token):
+        from app.voice.gateway import dispatch_tool
+        session.on_model_text("Read-back of the proposal")
+        session.finish_model_turn()
+        session.on_user_text("हाँ")
+        return await dispatch_tool(session, "confirm_action", {"token": token})
+
+    async def test_confirm_only_after_readback_and_explicit_yes(self, db_conn):
+        from app.voice.gateway import dispatch_tool
+        from app.voice.confirm_gate import SessionState
+
+        session = SessionState("strict-gate")
+        token = await self._proposal(session, "propose_sale", {"items": [{"product": "chawal", "qty": 2}]})
+        session.on_user_text("haan")
+        assert (await dispatch_tool(session, "confirm_action", {"token": token}))["status"] == "rejected"
+        session.on_model_text("Two kilos rice, Rs 120")
+        session.finish_model_turn()
+        session.on_user_text("yes, change it to one kilo")
+        assert (await dispatch_tool(session, "confirm_action", {"token": token}))["status"] == "rejected"
+        session.on_user_text("yes")
+        receipt = await dispatch_tool(session, "confirm_action", {"token": token})
+        assert receipt["status"] == "committed" and receipt["verified"]
+        assert receipt["total_rupees"] == 120
+
+    async def test_duplicate_repayment_across_sessions(self, db_conn):
+        from app.voice.gateway import dispatch_tool
+        from app.voice.confirm_gate import SessionState
+
+        first, second = SessionState("repay-first"), SessionState("repay-second")
+        args = {"customer": "Suresh Kumar", "amount_rupees": 300}
+        a = await self._proposal(first, "propose_repayment", args)
+        b = await self._proposal(second, "propose_repayment", args)
+        receipt = await self._approve(first, a)
+        assert receipt["status"] == "committed" and receipt["verified"]
+        replay = await self._approve(second, b)
+        assert replay["status"] == "duplicate_suspected"
+        duplicate = await dispatch_tool(SessionState("third"), "propose_repayment", args)
+        assert duplicate["status"] == "duplicate_suspected"
+        row = await (await db_conn.execute("SELECT balance_paise FROM customers WHERE id = 2")).fetchone()
+        assert row["balance_paise"] == 45000
+
+    async def test_rollback_when_stock_changes_after_proposal(self, db_conn):
+        from app.voice.confirm_gate import SessionState
+
+        session = SessionState("stock-race")
+        token = await self._proposal(session, "propose_sale", {
+            "items": [{"product": "chawal", "qty": 1}, {"product": "Maggi", "qty": 2}],
+        })
+        await db_conn.execute("UPDATE products SET stock_qty = 0 WHERE id = 6")
+        await db_conn.commit()
+        receipt = await self._approve(session, token)
+        assert receipt["status"] == "failed"
+        stock = await (await db_conn.execute("SELECT stock_qty FROM products WHERE id = 1")).fetchone()
+        assert stock["stock_qty"] == 45
+        rows = await (await db_conn.execute("SELECT count(*) n FROM sales WHERE session_id = %s", (session.id,))).fetchone()
+        assert rows["n"] == 0
+
+    async def test_expired_and_cross_session_tokens_cannot_commit(self, db_conn):
+        from app.voice.gateway import dispatch_tool
+        from app.voice.confirm_gate import SessionState
+
+        session = SessionState("token-owner")
+        token = await self._proposal(session, "propose_sale", {"items": [{"product": "chawal", "qty": 1}]})
+        other = SessionState("other")
+        assert (await dispatch_tool(other, "cancel_action", {"token": token}))["status"] == "rejected"
+        assert (await dispatch_tool(other, "confirm_action", {"token": token}, dashboard_approval=True))["status"] == "rejected"
+        await db_conn.execute("UPDATE pending_actions SET expires_at = now() - interval '1 second' WHERE token = %s", (token,))
+        await db_conn.commit()
+        result = await dispatch_tool(session, "confirm_action", {"token": token}, dashboard_approval=True)
+        assert result["status"] == "rejected"
+
+    async def test_purchase_order_override_persists_verified(self, db_conn):
+        from app.voice.gateway import dispatch_tool
+        from app.voice.confirm_gate import SessionState
+
+        session = SessionState("po")
+        suggestion = await dispatch_tool(session, "suggest_reorder", {"product": "mustard oil"})
+        assert suggestion["status"] == "suggestion_ready"
+        po_id = suggestion["draft_po_id"]
+        token = await self._proposal(session, "propose_purchase_order", {"draft_po_id": po_id, "qty": 30})
+        result = await self._approve(session, token)
+        assert result["status"] == "committed" and result["verified"]
+        item = await (await db_conn.execute("SELECT qty FROM purchase_order_items WHERE po_id = %s", (po_id,))).fetchone()
+        assert item["qty"] == 30
+        po = await (await db_conn.execute("SELECT status, total_paise FROM purchase_orders WHERE id = %s", (po_id,))).fetchone()
+        assert po["status"] == "approved" and po["total_paise"] == 450000
+
+    async def test_multi_action_credit_sale_stock_summary(self, db_conn):
+        from app.voice.gateway import dispatch_tool
+        from app.voice.confirm_gate import SessionState
+
+        session = SessionState("multi-action")
+        token = await self._proposal(session, "propose_sale", {
+            "customer": "Rohit Sharma", "items": [{"product": "mustard oil", "qty": 2}, {"product": "sugar", "qty": 1}],
+            "credit_rupees": 200,
+        })
+        receipt = await self._approve(session, token)
+        assert receipt["status"] == "committed" and receipt["verified"]
+        assert receipt["total_rupees"] == 405
+        assert receipt["credit_rupees"] == 200
+        assert receipt["new_balance_rupees"] == 385
+        stock = await dispatch_tool(session, "get_stock", {"product": "sugar"})
+        assert stock["stock_qty"] == 18
+        summary = await dispatch_tool(session, "get_daily_summary", {})
+        assert summary["total_rupees"] >= 405
+        assert summary["new_udhaar_rupees"] >= 200
+
+    async def test_concurrent_confirmation_same_token_only_once(self, db_conn):
+        from app.voice.gateway import dispatch_tool
+        from app.voice.confirm_gate import SessionState
+
+        session = SessionState("double-click")
+        token = await self._proposal(session, "propose_repayment", {"customer": "Suresh Kumar", "amount_rupees": 100})
+        results = await asyncio.gather(*[
+            dispatch_tool(SessionState(session.id), "confirm_action", {"token": token}, dashboard_approval=True)
+            for _ in range(2)
+        ])
+        assert sorted(r["status"] for r in results) == ["committed", "rejected"]
+        balance = await (await db_conn.execute("SELECT balance_paise FROM customers WHERE id = 2")).fetchone()
+        assert balance["balance_paise"] == 65000

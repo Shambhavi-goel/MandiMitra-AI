@@ -4,6 +4,8 @@ from __future__ import annotations
 import hashlib
 import json
 from typing import Any
+from decimal import Decimal, ROUND_HALF_UP
+from app.services.validation import to_paise
 
 from psycopg import AsyncConnection
 
@@ -53,7 +55,10 @@ async def propose_sale(
 
     for raw in items_raw:
         query = raw.get("product", "")
-        qty = parse_qty(raw.get("qty", 1))
+        try:
+            qty = parse_qty(raw.get("qty"))
+        except (ValueError, TypeError):
+            return {"status": "invalid_quantity", "detail": "Please specify the quantity clearly"}
         unit = normalise_unit(raw.get("unit") or "")
 
         res = await resolve_product(conn, query, context_product_ids)
@@ -76,10 +81,13 @@ async def propose_sale(
                 "expected_unit": product["unit"],
             }
 
+        if product["unit"] in {"packet", "piece", "bottle"} and not qty.is_integer():
+            return {"status": "invalid_quantity", "detail": "This item requires a whole number of units"}
+
         # Merge duplicate lines
         existing = next((x for x in resolved_items if x["product_id"] == product["id"]), None)
         if existing:
-            existing["qty"] += qty
+            existing["qty"] = round(existing["qty"] + qty, 3)
         else:
             resolved_items.append({
                 "product_id": product["id"],
@@ -109,7 +117,7 @@ async def propose_sale(
 
     # Compute totals
     for item in resolved_items:
-        item["line_total_paise"] = round(item["qty"] * item["price_paise"])
+        item["line_total_paise"] = int((Decimal(str(item["qty"])) * item["price_paise"]).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
 
     total_paise = sum(item["line_total_paise"] for item in resolved_items)
 
@@ -117,14 +125,17 @@ async def propose_sale(
     credit_paise = 0
     resolved_customer = None
 
-    if credit_rupees is not None and credit_rupees > 0:
-        credit_paise = round(credit_rupees * 100)
-        if credit_paise > total_paise:
-            credit_paise = total_paise
-    elif paid_rupees is not None:
-        paid_paise_input = round(paid_rupees * 100)
-        credit_paise = max(0, total_paise - paid_paise_input)
-
+    try:
+        credit_input = to_paise(credit_rupees) if credit_rupees is not None else None
+        paid_input = to_paise(paid_rupees) if paid_rupees is not None else None
+    except ValueError as exc:
+        return {"status": "error", "detail": str(exc)}
+    if credit_input is not None:
+        credit_paise = credit_input
+    elif paid_input is not None:
+        credit_paise = total_paise - paid_input
+    if not 0 <= credit_paise <= total_paise or (paid_input is not None and paid_input + credit_paise != total_paise):
+        return {"status": "error", "detail": "Cash and credit must add up to the exact sale total"}
     paid_paise = total_paise - credit_paise
 
     if credit_paise > 0:
@@ -153,8 +164,13 @@ async def propose_sale(
     elif customer:
         # Customer mentioned but no credit — resolve anyway for the name in receipt
         cust_res = await resolve_customer(conn, customer, context_customer_ids)
-        if cust_res.status == "resolved":
-            resolved_customer = cust_res.match
+        if cust_res.status != "resolved":
+            return {
+                "status": cust_res.status,
+                "detail": "Please clarify the customer, or explicitly use a walk-in sale",
+                "candidates": [{"id": c["id"], "name": c["name"]} for c in cust_res.candidates],
+            }
+        resolved_customer = cust_res.match
 
     # Build payload (all amounts in paise, all ids resolved)
     payload = {
@@ -206,15 +222,15 @@ def _build_summary(payload: dict) -> str:
         f"{it['product_name']} {it['qty']} {it['unit']}"
         for it in payload["items"]
     )
-    total = payload["total_paise"] // 100
-    credit = payload["credit_paise"] // 100
-    paid = payload["paid_paise"] // 100
-    if credit > 0:
+    total = _format_rupees(payload["total_paise"])
+    credit = _format_rupees(payload["credit_paise"])
+    paid = _format_rupees(payload["paid_paise"])
+    if payload["credit_paise"] > 0:
         return (
-            f"{cust}: {items_str}, total Rs {total}, "
-            f"Rs {credit} udhaar, Rs {paid} cash"
+            f"{cust}: {items_str}, total {total}, "
+            f"{credit} udhaar, {paid} cash"
         )
-    return f"{cust}: {items_str}, total Rs {total}, cash"
+    return f"{cust}: {items_str}, total {total}, cash"
 
 
 async def commit_sale(conn: AsyncConnection, pa: dict, session_id: str) -> dict[str, Any]:
@@ -258,16 +274,16 @@ async def commit_sale(conn: AsyncConnection, pa: dict, session_id: str) -> dict[
 
         sale_id = row["id"]
 
-        for item in p["items"]:
+        for item in sorted(p["items"], key=lambda item: item["product_id"]):
             # Decrement stock atomically — fail if not enough
             stock_row = await (await conn.execute(
                 """
                 UPDATE products
                 SET stock_qty = stock_qty - %s
-                WHERE id = %s AND stock_qty >= %s
+                WHERE id = %s AND stock_qty >= %s AND shop_id = %s AND price_paise = %s
                 RETURNING stock_qty
                 """,
-                (item["qty"], item["product_id"], item["qty"]),
+                (item["qty"], item["product_id"], item["qty"], settings.shop_id, item["price_paise"]),
             )).fetchone()
 
             if stock_row is None:
@@ -298,11 +314,14 @@ async def commit_sale(conn: AsyncConnection, pa: dict, session_id: str) -> dict[
                 """
                 UPDATE customers
                 SET balance_paise = balance_paise + %s
-                WHERE id = %s
+                WHERE id = %s AND shop_id = %s
+                  AND balance_paise + %s <= credit_limit_paise
                 RETURNING balance_paise
                 """,
-                (p["credit_paise"], p["customer_id"]),
+                (p["credit_paise"], p["customer_id"], settings.shop_id, p["credit_paise"]),
             )).fetchone()
+            if bal_row is None:
+                raise SaleError("Customer unavailable or current credit limit exceeded")
             new_balance = bal_row["balance_paise"]
 
             await conn.execute(

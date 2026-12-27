@@ -1,7 +1,8 @@
 """Daily summary aggregates."""
 from __future__ import annotations
 
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta
+from zoneinfo import ZoneInfo
 
 from psycopg import AsyncConnection
 
@@ -13,12 +14,11 @@ async def get_daily_summary(
     for_date: date | None = None,
 ) -> dict:
     if for_date is None:
-        for_date = date.today()
+        for_date = datetime.now(ZoneInfo("Asia/Kolkata")).date()
 
     day_start = datetime(for_date.year, for_date.month, for_date.day, 0, 0, 0,
-                         tzinfo=timezone.utc)
-    day_end = datetime(for_date.year, for_date.month, for_date.day, 23, 59, 59,
-                       tzinfo=timezone.utc)
+                         tzinfo=ZoneInfo("Asia/Kolkata"))
+    day_end = day_start + timedelta(days=1)
 
     # Total sales stats
     sales_row = await (await conn.execute(
@@ -29,7 +29,7 @@ async def get_daily_summary(
             COALESCE(SUM(paid_paise), 0)  AS cash_paise,
             COALESCE(SUM(credit_paise), 0) AS credit_paise
         FROM sales
-        WHERE shop_id = %s AND created_at BETWEEN %s AND %s
+        WHERE shop_id = %s AND created_at >= %s AND created_at < %s
         """,
         (settings.shop_id, day_start, day_end),
     )).fetchone()
@@ -44,7 +44,7 @@ async def get_daily_summary(
         FROM sale_items si
         JOIN sales s ON s.id = si.sale_id
         JOIN products p ON p.id = si.product_id
-        WHERE s.shop_id = %s AND s.created_at BETWEEN %s AND %s
+        WHERE s.shop_id = %s AND s.created_at >= %s AND created_at < %s
         GROUP BY p.id, p.name, p.unit
         ORDER BY total_paise DESC
         LIMIT 3
@@ -60,7 +60,7 @@ async def get_daily_summary(
                COUNT(*) AS num_repayments
         FROM ledger_entries
         WHERE shop_id = %s AND kind = 'repayment'
-          AND created_at BETWEEN %s AND %s
+          AND created_at >= %s AND created_at < %s
         """,
         (settings.shop_id, day_start, day_end),
     )).fetchone()
@@ -72,7 +72,7 @@ async def get_daily_summary(
         SELECT COALESCE(SUM(credit_paise), 0) AS new_udhaar_paise
         FROM sales
         WHERE shop_id = %s AND credit_paise > 0
-          AND created_at BETWEEN %s AND %s
+          AND created_at >= %s AND created_at < %s
         """,
         (settings.shop_id, day_start, day_end),
     )).fetchone()
@@ -90,9 +90,9 @@ async def get_daily_summary(
     )).fetchall()
     low_stock = [dict(r) for r in low_stock]
 
-    total_rupees = sales["total_paise"] / 100
-    cash_rupees = sales["cash_paise"] / 100
-    credit_rupees = sales["credit_paise"] / 100
+    total_rupees = float(sales["total_paise"]) / 100
+    cash_rupees = float(sales["cash_paise"]) / 100
+    credit_rupees = float(sales["credit_paise"]) / 100
 
     say = (
         f"Aaj {for_date.strftime('%d %B')} ko: "
@@ -111,15 +111,15 @@ async def get_daily_summary(
         "total_rupees": total_rupees,
         "cash_rupees": cash_rupees,
         "credit_rupees": credit_rupees,
-        "new_udhaar_rupees": new_udhaar_paise / 100,
-        "repayments_rupees": repayments["repayments_paise"] / 100,
+        "new_udhaar_rupees": float(new_udhaar_paise) / 100,
+        "repayments_rupees": float(repayments["repayments_paise"]) / 100,
         "num_repayments": repayments["num_repayments"],
         "top_items": [
             {
                 "name": i["name"],
                 "unit": i["unit"],
                 "total_qty": float(i["total_qty"]),
-                "total_rupees": i["total_paise"] / 100,
+                "total_rupees": float(i["total_paise"]) / 100,
             }
             for i in top_items
         ],

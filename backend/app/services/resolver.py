@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import re
+import math
+import unicodedata
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -25,7 +27,7 @@ class Resolution:
 def _normalise(text: str) -> str:
     """Lowercase, strip punctuation, collapse repeated vowels, drop Hindi fillers."""
     t = text.lower().strip()
-    t = re.sub(r"[^\w\s]", " ", t)
+    t = "".join(ch if ch.isalnum() or ch.isspace() or unicodedata.category(ch).startswith("M") else " " for ch in t)
     # Collapse repeated vowels: chaawal -> chawal
     t = re.sub(r"([aeiou])\1+", r"\1", t)
     # Drop common fillers
@@ -40,10 +42,12 @@ def decide(candidates: list[dict], context_ids: set[int] | None = None) -> Resol
 
     # Apply context boost
     if context_ids:
-        for c in candidates:
-            if c["id"] in context_ids:
-                c = dict(c)
-                c["score"] = min(1.0, c["score"] + CONTEXT_BOOST)
+        candidates = [
+            {**c, "score": min(1.0, c["score"] + CONTEXT_BOOST)}
+            if c["id"] in context_ids and FLOOR <= c["score"] < ACCEPT_THRESHOLD
+            else c
+            for c in candidates
+        ]
 
     candidates = sorted(candidates, key=lambda x: x["score"], reverse=True)
     top = candidates[0]
@@ -102,6 +106,7 @@ async def resolve_customer(
                c.balance_paise, c.credit_limit_paise,
                GREATEST(
                    similarity(lower(c.name), %(q)s),
+                   CASE WHEN split_part(lower(c.name), ' ', 1) = %(q)s THEN 1.0 ELSE 0.0 END,
                    COALESCE((SELECT MAX(similarity(lower(a), %(q)s))
                              FROM unnest(c.aliases) a), 0)
                ) AS score
@@ -126,7 +131,8 @@ UNIT_SYNONYMS: dict[str, str] = {
 }
 
 FRACTION_WORDS: dict[str, float] = {
-    "aadha": 0.5, "half": 0.5,
+    "aadha": 0.5, "half": 0.5, "आधा": 0.5,
+    "ek": 1, "do": 2, "teen": 3, "char": 4, "paanch": 5,
     "dedh": 1.5,
     "dhai": 2.5,
     "savaa": 1.25,
@@ -138,14 +144,11 @@ def normalise_unit(unit: str) -> str:
 
 
 def parse_qty(qty: float | int | str | None) -> float:
-    if qty is None:
-        return 1.0
-    if isinstance(qty, (int, float)):
-        return float(qty)
+    """Reject unclear, nonfinite, nonpositive or over-precise quantities."""
+    if qty is None or isinstance(qty, bool):
+        raise ValueError("Please specify a valid quantity")
     s = str(qty).lower().strip()
-    if s in FRACTION_WORDS:
-        return FRACTION_WORDS[s]
-    try:
-        return float(s)
-    except ValueError:
-        return 1.0
+    value = FRACTION_WORDS[s] if s in FRACTION_WORDS else float(s)
+    if not math.isfinite(value) or value <= 0 or value > 999999999 or round(value, 3) != value:
+        raise ValueError("Quantity must be positive with at most three decimal places")
+    return float(value)

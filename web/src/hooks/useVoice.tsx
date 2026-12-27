@@ -14,6 +14,7 @@ interface VoiceContextValue {
   transcripts: TranscriptEntry[]
   lastToolResult: ToolResult | null
   pendingCards: PendingCard[]
+  error: string | null
   lastLatencyMs: number | null
   start: () => void
   stop: () => void
@@ -24,6 +25,7 @@ interface VoiceContextValue {
 const VoiceContext = createContext<VoiceContextValue | null>(null)
 
 export function VoiceProvider({ children }: { children: React.ReactNode }) {
+  const [error, setError] = useState<string | null>(null)
   const [state, setState] = useState<VoiceState>('idle')
   const [transcripts, setTranscripts] = useState<TranscriptEntry[]>([])
   const [lastToolResult, setLastToolResult] = useState<ToolResult | null>(null)
@@ -34,28 +36,40 @@ export function VoiceProvider({ children }: { children: React.ReactNode }) {
 
   // SSE for dashboard live updates
   useEffect(() => {
+    let disposed = false
+    const refreshPending = async () => {
+      try {
+        const response = await fetch('/api/pending')
+        if (!response.ok) return
+        const cards = await response.json() as PendingCard[]
+        if (!disposed) setPendingCards(cards)
+      } catch { /* retry on next poll */ }
+    }
+    void refreshPending()
+    const timer = window.setInterval(refreshPending, 3000)
     const es = new EventSource('/events')
     es.onmessage = (e) => {
       try {
         const msg = JSON.parse(e.data)
-        if (msg.type === 'pending_created') {
-          setPendingCards(prev => [
-            { token: msg.token, summary: msg.summary, action_type: msg.action_type },
-            ...prev.filter(c => c.token !== msg.token),
-          ])
-        } else if (msg.type === 'committed' || msg.type === 'cancelled') {
-          setPendingCards(prev => prev.filter(c => c.token !== msg.token))
+        if (['pending_created', 'committed', 'cancelled', 'action_log'].includes(msg.type)) {
+          void refreshPending()
           queryClient.invalidateQueries()
         } else if (msg.type === 'stock_changed') {
           queryClient.invalidateQueries({ queryKey: ['products'] })
         }
-      } catch { /* ignore parse errors */ }
+      } catch { /* ignore malformed event */ }
     }
-    return () => es.close()
+    return () => {
+      disposed = true
+      clearInterval(timer)
+      es.close()
+    }
   }, [queryClient])
 
   const start = useCallback(() => {
-    if (clientRef.current) return
+    if (clientRef.current && state !== 'idle' && state !== 'error') return
+    clientRef.current?.destroy()
+    setError(null)
     const client = new VoiceClient({
       onStateChange: setState,
       onTranscript: (entry) => setTranscripts(prev => [...prev.slice(-49), entry]),
@@ -63,31 +77,40 @@ export function VoiceProvider({ children }: { children: React.ReactNode }) {
         setLastToolResult(result)
         queryClient.invalidateQueries()
       },
-      onError: (msg) => console.error('Voice error:', msg),
+      onError: setError,
       onLatency: (ms) => setLastLatencyMs(ms),
     })
     clientRef.current = client
     client.start()
-  }, [queryClient])
+  }, [queryClient, state])
 
   const stop = useCallback(() => {
     clientRef.current?.stop()
     clientRef.current = null
   }, [])
 
-  const approvePending = useCallback((token: string) => {
-    clientRef.current?.sendControl({ type: 'approve', token })
-  }, [])
+  const submitApproval = useCallback(async (token: string, action: 'confirm' | 'cancel') => {
+    setError(null)
+    try {
+      const response = await fetch(`/api/pending/${encodeURIComponent(token)}/${action}`, { method: 'POST' })
+      const result = await response.json()
+      if (!response.ok) throw new Error(result.detail ?? 'Approval failed')
+      setLastToolResult({ tool: action, result })
+      setPendingCards(prev => prev.filter(card => card.token !== token))
+      queryClient.invalidateQueries()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Approval failed')
+    }
+  }, [queryClient])
 
-  const rejectPending = useCallback((token: string) => {
-    clientRef.current?.sendControl({ type: 'reject', token })
-  }, [])
+  const approvePending = useCallback((token: string) => { void submitApproval(token, 'confirm') }, [submitApproval])
+  const rejectPending = useCallback((token: string) => { void submitApproval(token, 'cancel') }, [submitApproval])
 
   useEffect(() => () => { clientRef.current?.destroy() }, [])
 
   return (
     <VoiceContext.Provider value={{
-      state, transcripts, lastToolResult, pendingCards,
+      state, error, transcripts, lastToolResult, pendingCards,
       lastLatencyMs, start, stop, approvePending, rejectPending,
     }}>
       {children}
