@@ -20,12 +20,23 @@ The backend test suite passed **89 tests**, using Python 3.12 and a disposable P
 
 The React TypeScript/Vite production build also passed. Docker Compose itself was not run in the current environment; the project retains PostgreSQL 16 in Compose.
 
-## Next implementation gate (P0 / live validation)
+## Second development pass: independent offline assistant
 
-1. Configure GEMINI_API_KEY and DEMO_PIN in the root .env (do not commit .env).
-2. Start Docker Compose; sign into the dashboard with the operator PIN.
-3. Check native Hindi and Hinglish audio input/output and tool round trips with the configured Live model. Verify that finalized transcripts arrive before confirm_action calls.
-4. Rehearse the five workflows with exact read-backs, ambiguity, barge-in, correction and duplicate prevention before the real demo.
-5. Record a varied evaluation set and report actual latency, intent accuracy, completion, verification and noise-resilience results.
+The earlier live voice integration has been superseded by a local-only implementation:
+- Local multilingual Whisper speech-to-text with explicit one-time model preparation, bounded audio requests and CPU inference.
+- Editable transcripts and a typed-command fallback; no speech recording is submitted as a transaction automatically.
+- Predictable bilingual retail command parsing and templated replies using the same transaction dispatcher.
+- Explicit dashboard approval for all financial writes, plus verified stock receipts.
+- Removed database port publishing to avoid local port 5432 conflicts; no change to the database volume.
+- Optional installed local English text-to-speech, without a cloud provider.
 
-The prototype has not been validated against a real Gemini Live session. No proposal performance targets are claimed. The current authorization is for a local synthetic-data demo only; production identity, multi-tenant isolation, and supplier integrations remain out of scope for this pass.
+The updated backend suite passed **128 tests** against disposable PostgreSQL 17 (including offline intent parsing, authenticated transcript review and all five retail workflows). The React/TypeScript production build passed. Model preparation could not complete in the restricted development environment, so real audio recognition and browser microphone playback remain untested. Docker Compose itself has not been executed here.
+
+## Next implementation gate (local validation)
+
+1. Start Docker Compose and test typed commands, pending approvals, database changes and action logs using synthetic demo data.
+2. Prepare the local speech model, allow the browser microphone and test recording, reviewing transcripts and submitting commands.
+3. Rehearse the five workflows in English, Hindi and Hinglish; measure actual speech accuracy, end-to-end latency and failure cases.
+4. Evaluate the limited parser against a varied command set and improve coverage based on real recognition errors.
+
+This is a changed prototype architecture, not a claim that continuous cloud-based conversational functionality or proposal performance targets have been fulfilled. Production identity, multi-tenant isolation and external supplier integration remain out of scope.

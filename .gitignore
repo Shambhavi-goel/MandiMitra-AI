@@ -83,3 +83,6 @@ backend/tests/audio/*.mp3
 *.bak
 *.tmp
 .DS_Store
+
+# Offline speech model weights (downloaded separately)
+backend/local_models/

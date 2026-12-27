@@ -2,7 +2,7 @@ import { CheckCircle, XCircle, Clock } from 'lucide-react'
 import { useVoice } from '../hooks/useVoice'
 
 export default function PendingApprovalCard() {
-  const { pendingCards, approvePending, rejectPending } = useVoice()
+  const { pendingCards, busyTokens, approvePending, rejectPending } = useVoice()
 
   if (pendingCards.length === 0) return null
 
@@ -24,15 +24,17 @@ export default function PendingApprovalCard() {
           </div>
           <div className="flex gap-2">
             <button
+              disabled={busyTokens.includes(card.token)}
               onClick={() => approvePending(card.token)}
-              className="flex-1 flex items-center justify-center gap-1.5 bg-green-500 hover:bg-green-600 text-white text-sm font-semibold py-2 px-3 rounded-lg transition-colors"
+              className="flex-1 flex items-center justify-center gap-1.5 bg-green-500 hover:bg-green-600 text-white text-sm font-semibold py-2 px-3 rounded-lg transition-colors disabled:opacity-50"
             >
               <CheckCircle className="w-4 h-4" />
               Approve
             </button>
             <button
+              disabled={busyTokens.includes(card.token)}
               onClick={() => rejectPending(card.token)}
-              className="flex-1 flex items-center justify-center gap-1.5 bg-red-500 hover:bg-red-600 text-white text-sm font-semibold py-2 px-3 rounded-lg transition-colors"
+              className="flex-1 flex items-center justify-center gap-1.5 bg-red-500 hover:bg-red-600 text-white text-sm font-semibold py-2 px-3 rounded-lg transition-colors disabled:opacity-50"
             >
               <XCircle className="w-4 h-4" />
               Reject

@@ -2,7 +2,7 @@
 import logging
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, Request, WebSocket
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 
@@ -66,6 +66,7 @@ from app.api.pending import router as pending_router
 from app.api.purchase_orders import router as po_router
 from app.api.actions import router as actions_router
 from app.api.dev import router as dev_router
+from app.api.assistant import router as assistant_router
 
 app.include_router(products_router)
 app.include_router(customers_router)
@@ -74,6 +75,7 @@ app.include_router(pending_router)
 app.include_router(po_router)
 app.include_router(actions_router)
 app.include_router(dev_router)
+app.include_router(assistant_router)
 
 
 # SSE stream
@@ -96,17 +98,6 @@ async def sse_events():
             "X-Accel-Buffering": "no",
         },
     )
-
-
-# Voice WebSocket
-@app.websocket("/ws/voice")
-async def voice_ws(websocket: WebSocket):
-    origin = websocket.headers.get("origin")
-    if (origin and origin not in LOCAL_ORIGINS) or not authenticated(websocket.cookies.get(COOKIE)):
-        await websocket.close(code=1008)
-        return
-    from app.voice.gateway import handle_voice_ws
-    await handle_voice_ws(websocket)
 
 
 @app.get("/")

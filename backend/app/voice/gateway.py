@@ -1,15 +1,11 @@
-"""Voice gateway: WebSocket bridge between browser audio and Gemini Live."""
+"""Transactional tool dispatcher for the local retail assistant."""
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
 import time
-import uuid
 from datetime import datetime, timezone
 from typing import Any
-
-from fastapi import WebSocket, WebSocketDisconnect
 
 from app.config import settings
 from app.db import get_conn
@@ -32,24 +28,8 @@ from app.services.summary import get_daily_summary, get_top_debtors
 from app.services.verify import verify_repayment, verify_sale, verify_purchase_order
 from app.voice.confirm_gate import SessionState, gate_allows
 from app.voice.events import broadcast
-from app.voice.prompt import SYSTEM_PROMPT
-from app.voice.tools import TOOL_DECLARATIONS
 
 logger = logging.getLogger(__name__)
-
-try:
-    from google import genai
-    from google.genai import types as gtypes
-
-    GENAI_AVAILABLE = True
-except ImportError:
-    GENAI_AVAILABLE = False
-    logger.warning("google-genai not installed; voice gateway will be unavailable")
-
-
-def _new_session_id() -> str:
-    return "sess_" + uuid.uuid4().hex[:12]
-
 
 async def _log_action(
     conn,
@@ -363,6 +343,13 @@ async def _run_tool(
         if action_type == "sale":
             receipt = await commit_sale(conn, pa, session.id)
             verification = await verify_sale(conn, receipt["sale_id"], payload)
+            # Read remaining quantities in the same verified transaction.
+            remaining = []
+            for item in payload["items"]:
+                stock = await get_stock_info(conn, item["product_id"])
+                if stock:
+                    remaining.append({"product": stock["name"], "qty": float(stock["stock_qty"]), "unit": stock["unit"]})
+            receipt["remaining_stock"] = remaining
         elif action_type == "repayment":
             receipt = await commit_repayment(conn, pa, session.id)
             verification = await verify_repayment(
@@ -407,189 +394,3 @@ async def _run_tool(
 
     else:
         return {"status": "error", "detail": f"Unknown tool: {tool_name}"}
-
-
-async def handle_voice_ws(websocket: WebSocket) -> None:
-    """Main WebSocket handler for voice sessions."""
-    await websocket.accept()
-    session = SessionState(id=_new_session_id())
-
-    if not GENAI_AVAILABLE:
-        await websocket.send_json({
-            "type": "error",
-            "message": "google-genai package not installed on server",
-        })
-        await websocket.close()
-        return
-
-    if not settings.gemini_api_key or settings.gemini_api_key == "your_gemini_api_key_here":
-        await websocket.send_json({"type": "error", "message": "Set GEMINI_API_KEY on the server to enable voice."})
-        await websocket.close(code=1008)
-        return
-
-    client = genai.Client(api_key=settings.gemini_api_key)
-
-    def live_config():
-        return gtypes.LiveConnectConfig(
-            response_modalities=["AUDIO"],
-            system_instruction=SYSTEM_PROMPT,
-            tools=[gtypes.Tool(function_declarations=TOOL_DECLARATIONS)],
-            input_audio_transcription=gtypes.AudioTranscriptionConfig(),
-            output_audio_transcription=gtypes.AudioTranscriptionConfig(),
-            speech_config=gtypes.SpeechConfig(
-                voice_config=gtypes.VoiceConfig(
-                    prebuilt_voice_config=gtypes.PrebuiltVoiceConfig(
-                        voice_name=settings.gemini_voice
-                    )
-                )
-            ),
-        )
-
-    try:
-        async with client.aio.live.connect(
-            model=settings.gemini_live_model,
-            config=live_config(),
-        ) as live:
-
-            async def mic_to_gemini():
-                while True:
-                    try:
-                        msg = await websocket.receive()
-                    except WebSocketDisconnect:
-                        return
-
-                    if msg.get("type") == "websocket.disconnect":
-                        return
-                    if "bytes" in msg and msg["bytes"]:
-                        await live.send_realtime_input(
-                            audio=gtypes.Blob(
-                                data=msg["bytes"],
-                                mime_type="audio/pcm;rate=16000",
-                            )
-                        )
-                    elif "text" in msg and msg["text"]:
-                        ctrl = json.loads(msg["text"])
-                        await _handle_control(session, live, websocket, ctrl)
-
-            async def gemini_to_speaker():
-                user_fragments = []
-                while True:
-                    async for m in live.receive():
-                        sc = m.server_content
-                        if sc:
-                            if sc.interrupted:
-                                session.model_spoke = False
-                                for token in list(session.pending):
-                                    await dispatch_tool(session, "cancel_action", {"token": token})
-                                await websocket.send_json({"type": "interrupted"})
-
-                            if sc.input_transcription:
-                                tr = sc.input_transcription
-                                if tr.text:
-                                    user_fragments.append(tr.text)
-                                if tr.finished:
-                                    text = "".join(user_fragments).strip()
-                                    user_fragments.clear()
-                                    if text:
-                                        session.on_user_text(text)
-                                        session.user_end_ts = datetime.now(timezone.utc)
-                                        session.first_audio_ts = None
-                                        await websocket.send_json({"type": "transcript", "role": "user", "text": text})
-                                        async with get_conn() as conn:
-                                            await conn.execute(
-                                                "INSERT INTO voice_turns (session_id, role, text, user_end_ts) VALUES (%s, 'user', %s, %s)",
-                                                (session.id, text, session.user_end_ts),
-                                            )
-
-                            if sc.output_transcription and sc.output_transcription.text:
-                                text = sc.output_transcription.text
-                                session.on_model_text(text)
-                                await websocket.send_json({
-                                    "type": "transcript",
-                                    "role": "assistant",
-                                    "text": text,
-                                })
-
-                            if sc.model_turn:
-                                for part in sc.model_turn.parts:
-                                    if part.inline_data:
-                                        if session.first_audio_ts is None:
-                                            session.mark_first_audio()
-                                            if session.user_turns:
-                                                async with get_conn() as conn:
-                                                    await conn.execute(
-                                                        "UPDATE voice_turns SET first_audio_ts = %s WHERE id = "
-                                                        "(SELECT id FROM voice_turns WHERE session_id = %s AND role = 'user' ORDER BY id DESC LIMIT 1) "
-                                                        "AND first_audio_ts IS NULL", (session.first_audio_ts, session.id),
-                                                    )
-                                        await websocket.send_bytes(part.inline_data.data)
-
-                            if sc.turn_complete:
-                                session.finish_model_turn()
-                                await websocket.send_json({"type": "turn_complete"})
-                                user_fragments.clear()
-
-                        if m.tool_call:
-                            responses = []
-                            for fc in m.tool_call.function_calls:
-                                tool_args = dict(fc.args or {})
-                                result = await dispatch_tool(session, fc.name, tool_args)
-                                responses.append(
-                                    gtypes.FunctionResponse(
-                                        id=fc.id,
-                                        name=fc.name,
-                                        response=result,
-                                    )
-                                )
-                                # Send tool result to dashboard
-                                await websocket.send_json({
-                                    "type": "tool_result",
-                                    "tool": fc.name,
-                                    "result": result,
-                                })
-                            await live.send_tool_response(function_responses=responses)
-
-            tasks = [asyncio.create_task(mic_to_gemini()), asyncio.create_task(gemini_to_speaker())]
-            try:
-                done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-                for task in done:
-                    task.result()
-            finally:
-                for task in tasks:
-                    task.cancel()
-                await asyncio.gather(*tasks, return_exceptions=True)
-
-    except WebSocketDisconnect:
-        logger.info("Voice WebSocket disconnected: %s", session.id)
-    except Exception as exc:
-        logger.exception("Voice gateway error: %s", exc)
-        try:
-            await websocket.send_json({"type": "error", "message": "Voice service unavailable. Check the server configuration."})
-        except Exception:
-            pass
-    finally:
-        await client.aio.aclose()
-        try:
-            await websocket.close()
-        except (RuntimeError, WebSocketDisconnect):
-            pass
-
-
-async def _handle_control(session: SessionState, live, websocket: WebSocket, ctrl: dict) -> None:
-    """Handle dashboard control messages (manual approve/reject)."""
-    ctrl_type = ctrl.get("type")
-
-    if ctrl_type == "approve":
-        token = ctrl.get("token")
-        if token:
-            result = await dispatch_tool(session, "confirm_action", {"token": token}, dashboard_approval=True)
-            await websocket.send_json({"type": "control_result", "action": "approve", "result": result})
-
-    elif ctrl_type == "reject":
-        token = ctrl.get("token")
-        if token:
-            result = await dispatch_tool(session, "cancel_action", {"token": token})
-            await websocket.send_json({"type": "control_result", "action": "reject", "result": result})
-
-    elif ctrl_type == "ping":
-        await websocket.send_json({"type": "pong"})

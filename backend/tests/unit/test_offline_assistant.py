@@ -1,0 +1,27 @@
+import httpx
+from app.main import app
+from app.config import settings
+
+
+async def test_local_assistant_auth_and_transcription_review(monkeypatch):
+    async def fake_dispatch(session, tool, args):
+        assert tool == "get_stock"
+        return {"status": "ok", "product": "Rice", "stock_qty": 45, "unit": "kg", "price_rupees": 60, "low_stock": False}
+
+    def fake_transcribe(data, language):
+        assert data == b"test audio"
+        assert language == "hi"
+        return "चावल कितना बचा है", "hi"
+
+    monkeypatch.setattr("app.api.assistant.transcribe", fake_transcribe)
+    monkeypatch.setattr("app.api.assistant.dispatch_tool", fake_dispatch)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://localhost:8000") as client:
+        assert (await client.post("/api/assistant/command", json={"text":"Stock of rice"})).status_code == 401
+        await client.post("/api/session/login", json={"pin":settings.demo_pin})
+        transcription = await client.post("/api/assistant/transcribe?language=hi", content=b"test audio")
+        assert transcription.json() == {"text":"चावल कितना बचा है", "language":"hi"}
+        response = await client.post("/api/assistant/command", json={"text":transcription.json()["text"]})
+        assert response.json()["result"]["stock_qty"] == 45
+        refusal = await client.post("/api/assistant/command", json={"text":"haan"})
+        assert refusal.json()["result"]["status"] == "clarify"

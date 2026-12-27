@@ -380,3 +380,55 @@ class TestDispatcherSafety:
         assert sorted(r["status"] for r in results) == ["committed", "rejected"]
         balance = await (await db_conn.execute("SELECT balance_paise FROM customers WHERE id = 2")).fetchone()
         assert balance["balance_paise"] == 65000
+
+
+class TestOfflineAssistantHTTP:
+    """Real database through authenticated local command and approval routes."""
+    async def test_local_workflows(self, db_conn):
+        import httpx
+        from app.main import app
+        from app.config import settings
+
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost:8000") as client:
+            assert (await client.post("/api/session/login", json={"pin":settings.demo_pin})).status_code == 200
+
+            async def send(command):
+                response = await client.post("/api/assistant/command", json={"text":command})
+                assert response.status_code == 200
+                return response.json()
+
+            stock = await send("चावल कितना बचा है")
+            assert stock["result"]["stock_qty"] == 45
+            sale = await send("Sell 2 kg rice to Ramesh Kumar")
+            assert sale["result"]["status"] == "needs_confirmation"
+            token = sale["result"]["token"]
+            assert (await send("confirm"))["result"]["status"] == "clarify"
+            before = await send("Stock of rice")
+            assert before["result"]["stock_qty"] == 45
+            approval = (await client.post(f"/api/pending/{token}/confirm")).json()
+            assert approval["status"] == "committed" and approval["verified"]
+            assert approval["remaining_stock"][0]["qty"] == 43
+            assert (await send("Stock of rice"))["result"]["stock_qty"] == 43
+
+            repay = await send("सुरेश कुमार ने तीन सौ रुपये दिए")
+            assert repay["result"]["status"] == "needs_confirmation"
+            token = repay["result"]["token"]
+            assert (await client.post(f"/api/pending/{token}/confirm")).json()["verified"]
+            assert (await send("Balance of Suresh Kumar"))["result"]["balance_rupees"] == 450
+
+            reorder = await send("Reorder mustard oil")
+            assert reorder["result"]["status"] == "suggestion_ready"
+            draft = reorder["result"]["draft_po_id"]
+            po = await send(f"Approve order {draft} qty 30")
+            assert po["result"]["status"] == "needs_confirmation"
+            token = po["result"]["token"]
+            assert (await client.post(f"/api/pending/{token}/confirm")).json()["verified"]
+
+            multi = await send("Rohit Sharma ko 2 litre mustard oil aur 1 kilo sugar diya, 200 udhaar mein add karo, aur sugar ka stock bhi check karna")
+            assert multi["result"]["status"] == "needs_confirmation"
+            token = multi["result"]["token"]
+            receipt = (await client.post(f"/api/pending/{token}/confirm")).json()
+            assert receipt["verified"]
+            assert len(receipt["remaining_stock"]) == 2
+            summary = await send("Today's summary")
+            assert summary["result"]["new_udhaar_rupees"] >= 200

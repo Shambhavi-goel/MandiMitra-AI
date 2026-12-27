@@ -7,7 +7,6 @@ export default defineConfig({
     proxy: {
       '/api': 'http://localhost:8000',
       '/events': { target: 'http://localhost:8000', changeOrigin: true },
-      '/ws': { target: 'ws://localhost:8000', ws: true },
     },
   },
 })

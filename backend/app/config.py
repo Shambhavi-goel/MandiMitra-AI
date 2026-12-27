@@ -4,9 +4,8 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
-    gemini_api_key: str = ""
-    gemini_live_model: str = "gemini-live-1"
-    gemini_voice: str = "Kore"
+    offline_model_path: str = "local_models/whisper-tiny"
+    offline_cpu_threads: int = 4
 
     database_url: str = "postgresql://mandi:mandi@localhost:5432/mandi"
 
